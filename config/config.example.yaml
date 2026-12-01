@@ -4,14 +4,23 @@
 #   비밀번호는 환경변수로: export LEGACY_DB_PW=... NEW_DB_PW=...
 # =====================================================================
 connections:
+  # 접속 정보는 항목별로 쓴다 (비밀번호에 @ : / # % 가 있어도 그대로 동작)
   legacy:   # 기존 ETL 적재 DB
-    url: "oracle+oracledb://ETL_USER:${LEGACY_DB_PW}@10.0.0.11:1521/?service_name=ORCL"
-    schema: DW            # 테이블 소유 스키마 (생략 시 접속 계정 기본 스키마)
+    host: 10.0.0.11
+    port: 1521
+    service_name: ORCLPDB1     # tnsnames.ora 의 SERVICE_NAME (SID 로 접속하면 service_name 대신 sid: ORCL)
+    user: ETL_USER
+    password: "${LEGACY_DB_PW}"  # 환경변수 권장. 직접 쓸 경우 반드시 따옴표: "p@ss:w0rd"
+    schema: DW                 # 테이블 소유 스키마 (생략 시 접속 계정 기본 스키마)
   new:      # 신규 ETL 적재 DB
-    url: "oracle+oracledb://ETL_USER:${NEW_DB_PW}@10.0.0.22:1521/?service_name=ORCL"
+    host: 10.0.0.22
+    port: 1521
+    service_name: ORCLPDB1
+    user: ETL_USER
+    password: "${NEW_DB_PW}"
     schema: DW
-  # Tibero 예: "mssql+pyodbc:///?odbc_connect=..." 대신 ODBC DSN + 호환 dialect 사용
-  # PostgreSQL 예: "postgresql+psycopg://user:${PW}@host:5432/db"
+  # driver 기본값은 oracle+oracledb. 다른 DB 는 driver 를 바꾸거나 url 한 줄로 지정:
+  #   url: "postgresql+psycopg://user:pa%40ss@host:5432/db"   ← url 방식에서는 @ 를 %40 으로 인코딩해야 함
 
 # Oracle 11g 이하라 thin 모드 접속이 안 되면 Instant Client 경로 지정 (thick 모드)
 # oracle_client_lib: "/opt/oracle/instantclient_19_20"

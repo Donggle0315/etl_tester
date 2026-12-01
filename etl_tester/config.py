@@ -42,8 +42,35 @@ class Normalize:
 
 @dataclass(frozen=True)
 class Connection:
-    url: str
+    url: object            # str 또는 sqlalchemy.engine.URL
     schema: str | None = None
+
+
+def _build_url(label: str, c: dict):
+    """접속 정보 → SQLAlchemy URL.
+
+    url 한 줄로 쓰거나, host/port/user/password/service_name(또는 sid) 를 항목별로 쓴다.
+    항목별로 쓰면 비밀번호에 @ : / # % 같은 특수문자가 있어도 자동 처리된다.
+    """
+    if c.get("url"):
+        return c["url"]
+    from sqlalchemy.engine import URL
+
+    missing = [k for k in ("host", "user") if not c.get(k)]
+    if missing:
+        raise ValueError(f"connections.{label}: url 또는 {missing} 항목이 필요함")
+    if c.get("service_name") and c.get("sid"):
+        raise ValueError(f"connections.{label}: service_name 과 sid 중 하나만 지정")
+    query = {"service_name": str(c["service_name"])} if c.get("service_name") else {}
+    return URL.create(
+        drivername=c.get("driver", "oracle+oracledb"),
+        username=str(c["user"]),
+        password=None if c.get("password") is None else str(c["password"]),
+        host=str(c["host"]),
+        port=int(c.get("port", 1521)),
+        database=str(c.get("sid") or c.get("database") or "") or None,
+        query=query,
+    )
 
 
 @dataclass(frozen=True)
@@ -104,8 +131,8 @@ def load_config(path: str | Path) -> AppConfig:
     data = _expand_env(yaml.safe_load(raw))
 
     conns = data["connections"]
-    legacy = Connection(conns["legacy"]["url"], conns["legacy"].get("schema"))
-    new = Connection(conns["new"]["url"], conns["new"].get("schema"))
+    legacy = Connection(_build_url("legacy", conns["legacy"]), conns["legacy"].get("schema"))
+    new = Connection(_build_url("new", conns["new"]), conns["new"].get("schema"))
 
     result_db = Path(data.get("result_db", "results/etl_results.db"))
     if not result_db.is_absolute():

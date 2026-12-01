@@ -25,7 +25,12 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ## 실제 환경 적용
 
 1. `cp config/config.example.yaml config/config.yaml` 후 DB 접속 정보와 테이블 목록을 작성합니다.
-2. 비밀번호는 환경변수로 넣습니다: `export LEGACY_DB_PW=... NEW_DB_PW=...`
+2. 접속 정보는 `host`, `port`, `service_name`(또는 `sid`), `user`, `password`를 항목별로 씁니다.
+   이렇게 쓰면 비밀번호에 `@ : / # %`가 있어도 그대로 동작합니다.
+   비밀번호는 환경변수로 넣는 것을 권장합니다: `export LEGACY_DB_PW='p@ssword' NEW_DB_PW='...'`
+   (셸에서는 작은따옴표로 감싸야 특수문자가 해석되지 않습니다.)
+   - `service_name`은 DB 이름(DB_NAME)과 다를 수 있습니다. `tnsnames.ora`의 `SERVICE_NAME`이나 SQL Developer/DBeaver/Toad 접속 설정의 "서비스 이름"을 쓰면 됩니다.
+   - 접속된 세션에서 확인: `SELECT SYS_CONTEXT('USERENV','SERVICE_NAME') FROM DUAL;`
 3. 접속 확인: `python -m etl_tester check-conn`
 4. 테이블 1개 시험: `python -m etl_tester run --table TB_ORDER`
 5. 상시 실행: `nohup python -m etl_tester schedule &` (또는 cron/서비스 등록)
