@@ -7,7 +7,7 @@ import traceback
 from datetime import datetime, timedelta
 
 from .compare import CompareResult, Diff, RowSet, compare_keyed, compare_keyless, resolve_columns
-from .config import AppConfig, TableRule
+from .config import AppConfig, TableRule, load_config, parse_hhmm
 from .db import Source, init_oracle_client
 from .store import ResultStore
 
@@ -21,42 +21,78 @@ def _spans(rule: TableRule, interval_minutes: int | None) -> tuple[timedelta, ti
     """(주기, 윈도우 길이). load_minutes 가 있으면 윈도우 = 주기 시작부터 적재 완료 시간까지."""
     interval = timedelta(minutes=interval_minutes or rule.interval_minutes)
     load = timedelta(minutes=rule.load_minutes) if rule.load_minutes else interval
+    if rule.times and not interval_minutes:
+        return interval, load
     return interval, min(load, interval)
+
+
+def _uses_times(rule: TableRule, interval_minutes: int | None) -> bool:
+    # full_interval_minutes 로 도는 보조 full 검증은 시각 목록이 아닌 주기 기준
+    return bool(rule.times) and not interval_minutes
+
+
+def slot_floor(rule: TableRule, t: datetime, interval_minutes: int | None = None) -> datetime:
+    """t 이전(포함) 가장 최근 인터페이스 시작 시각."""
+    if _uses_times(rule, interval_minutes):
+        tms = [parse_hhmm(x) for x in rule.times]
+        for d in range(0, 3):
+            day = (t - timedelta(days=d)).date()
+            cands = [datetime.combine(day, tm) for tm in tms if datetime.combine(day, tm) <= t]
+            if cands:
+                return max(cands)
+        raise RuntimeError(f"{rule.name}: 인터페이스 시각 계산 실패")
+    interval, _ = _spans(rule, interval_minutes)
+    hh, mm = (int(x) for x in rule.anchor.split(":"))
+    anchor = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return anchor + ((t - anchor) // interval) * interval   # 음수도 floor 처리됨
+
+
+def slot_next(rule: TableRule, s: datetime, interval_minutes: int | None = None) -> datetime:
+    """s 다음 인터페이스 시작 시각."""
+    if _uses_times(rule, interval_minutes):
+        tms = [parse_hhmm(x) for x in rule.times]
+        for d in range(0, 2):
+            day = (s + timedelta(days=d)).date()
+            cands = [datetime.combine(day, tm) for tm in tms if datetime.combine(day, tm) > s]
+            if cands:
+                return min(cands)
+    interval, _ = _spans(rule, interval_minutes)
+    return s + interval
 
 
 def window_for(rule: TableRule, now: datetime, interval_minutes: int | None = None) -> tuple[datetime, datetime]:
     """now 기준으로 검증 가능한 가장 최근 적재 윈도우 [start, end).
 
-    검증 가능 시점 = start + 윈도우 길이(load_minutes 또는 주기) + lag_minutes
-    예) 10분 주기, load_minutes=7, lag=0 → 10:00~10:07 윈도우를 10:07 에 검증 (10:10 다음 적재 전)
+    검증 가능 시점 = 인터페이스 시작 + 윈도우 길이(load_minutes 또는 주기) + lag_minutes
+    예) 10:00 인터페이스, load_minutes=7 → 10:00~10:07 윈도우를 10:07 에 검증 (10:10 다음 적재 전)
     """
-    interval, load = _spans(rule, interval_minutes)
-    hh, mm = (int(x) for x in rule.anchor.split(":"))
-    anchor = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    t = now - timedelta(minutes=rule.lag_minutes) - load
-    steps = (t - anchor) // interval          # 음수도 floor 처리됨
-    start = anchor + steps * interval
+    _, load = _spans(rule, interval_minutes)
+    start = slot_floor(rule, now - timedelta(minutes=rule.lag_minutes) - load, interval_minutes)
     return start, start + load
 
 
 def next_load_start(rule: TableRule, win_start: datetime) -> datetime | None:
-    """해당 윈도우 다음 적재가 시작되는 시각 (load_minutes 설정 시에만 의미 있음)."""
-    if not rule.load_minutes or rule.load_minutes >= rule.interval_minutes:
+    """해당 윈도우 다음 적재가 시작되는 시각 (적재 완료 시간이 주기보다 짧을 때만 의미 있음)."""
+    if not rule.load_minutes:
         return None
-    return win_start + timedelta(minutes=rule.interval_minutes)
+    nxt = slot_next(rule, win_start)
+    if win_start + timedelta(minutes=rule.load_minutes) >= nxt:
+        return None
+    return nxt
 
 
 def due_windows(rule: TableRule, now: datetime, last_end: datetime | None,
                 interval_minutes: int | None = None, max_catchup: int = 3) -> list[tuple[datetime, datetime]]:
     """아직 검증하지 않은 윈도우 목록 (최대 max_catchup 개, 오래된 순)."""
-    interval, _ = _spans(rule, interval_minutes)
+    _, load = _spans(rule, interval_minutes)
     start, end = window_for(rule, now, interval_minutes)
     wins = []
     while (last_end is None or end > last_end) and len(wins) < max_catchup:
         wins.append((start, end))
         if last_end is None:
             break
-        start, end = start - interval, end - interval
+        start = slot_floor(rule, start - timedelta(microseconds=1), interval_minutes)
+        end = start + load
     return list(reversed(wins))
 
 
@@ -173,10 +209,34 @@ class Runner:
                     done += 1
         return done
 
+    def reload_if_changed(self) -> bool:
+        """설정 파일/등록 테이블 변경 시 테이블 목록 다시 읽기 (DB 접속 정보 변경은 재시작 필요)."""
+        fp = self.cfg.fingerprint()
+        if fp == self._fingerprint:
+            return False
+        try:
+            new_cfg = load_config(self.cfg.path)
+        except Exception:  # noqa: BLE001
+            log.exception("설정 다시 읽기 실패 → 기존 설정으로 계속")
+            self._fingerprint = fp
+            return False
+        before = {t.name for t in self.cfg.tables}
+        after = {t.name for t in new_cfg.tables}
+        self.cfg, self._fingerprint = new_cfg, new_cfg.fingerprint()
+        log.info("설정 변경 반영: 테이블 %d개 (추가 %s, 삭제 %s)", len(after),
+                 sorted(after - before) or "-", sorted(before - after) or "-")
+        for e in new_cfg.load_errors:
+            log.warning("테이블 설정 오류(건너뜀): %s", e)
+        return True
+
     def serve(self, poll_seconds: int = 10) -> None:
+        self._fingerprint = self.cfg.fingerprint()
         log.info("스케줄러 시작: 테이블 %d개, poll=%ss", len(self.cfg.tables), poll_seconds)
+        for e in self.cfg.load_errors:
+            log.warning("테이블 설정 오류(건너뜀): %s", e)
         while True:
             try:
+                self.reload_if_changed()
                 self.tick()
             except Exception:  # noqa: BLE001
                 log.exception("스케줄 루프 오류")

@@ -50,3 +50,30 @@ class Window(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimeList(unittest.TestCase):
+    def setUp(self):
+        self.r = rule(interval_minutes=10, times=["10:00", "10:10", "10:20", "14:05"], load_minutes=7)
+
+    def test_window_after_load(self):
+        self.assertEqual(window_for(self.r, dt(2026, 12, 1, 10, 7)), (dt(2026, 12, 1, 10, 0), dt(2026, 12, 1, 10, 7)))
+        self.assertEqual(window_for(self.r, dt(2026, 12, 1, 10, 26, 59))[0], dt(2026, 12, 1, 10, 10))
+        # 마지막 시각 이후 ~ 다음 날 첫 시각 전까지는 14:05 구간
+        self.assertEqual(window_for(self.r, dt(2026, 12, 2, 9, 0)), (dt(2026, 12, 1, 14, 5), dt(2026, 12, 1, 14, 12)))
+
+    def test_next_load_and_catchup(self):
+        self.assertEqual(next_load_start(self.r, dt(2026, 12, 1, 10, 20)), dt(2026, 12, 1, 14, 5))
+        self.assertEqual(next_load_start(self.r, dt(2026, 12, 1, 14, 5)), dt(2026, 12, 2, 10, 0))
+        wins = due_windows(self.r, dt(2026, 12, 1, 14, 30), last_end=dt(2026, 12, 1, 10, 17))
+        self.assertEqual([w[0] for w in wins], [dt(2026, 12, 1, 10, 20), dt(2026, 12, 1, 14, 5)])
+
+    def test_overlap_rejected(self):
+        with self.assertRaises(ValueError):
+            rule(interval_minutes=10, times=["10:00", "10:05"], load_minutes=7)
+        with self.assertRaises(ValueError):
+            rule(interval_minutes=10, times=["10:00"])  # load_minutes 필요
+
+    def test_midnight_crossing(self):
+        r = rule(interval_minutes=60, times=["23:30"], load_minutes=50)
+        self.assertEqual(window_for(r, dt(2026, 12, 2, 0, 21)), (dt(2026, 12, 1, 23, 30), dt(2026, 12, 2, 0, 20)))

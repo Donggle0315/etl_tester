@@ -195,7 +195,8 @@ def resolve_columns(legacy_cols, new_cols, keys, compare_columns, exclude_column
             raise ValueError(f"키 컬럼 {k} 이(가) 조회 결과에 없음 (legacy={k in lset}, new={k in nset})")
     excl = set(exclude_columns)
     if compare_columns:
-        cols = [c for c in compare_columns if c not in excl]
+        # 명시적으로 선택한 컬럼은 exclude_columns 보다 우선
+        cols = [c for c in compare_columns if c not in keys]
         missing = [c for c in cols if c not in lset or c not in nset]
         if missing:
             raise ValueError(f"compare_columns 중 조회 결과에 없는 컬럼: {missing}")

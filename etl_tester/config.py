@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field, replace
+from datetime import datetime, time
 from pathlib import Path
 
 import yaml
@@ -93,6 +94,51 @@ class TableRule:
     normalize: Normalize = field(default_factory=Normalize)
     enabled: bool = True
     description: str = ""
+    # 인터페이스 시각 목록 ("HH:MM"). 지정 시 interval/anchor 대신 이 시각마다 [시각, 시각+load_minutes) 검증
+    times: tuple[str, ...] | None = None
+    time_from: str | None = None      # 등록 화면에서 시각 목록을 만들 때 쓴 운영 시작/종료 시각 (참고용)
+    time_to: str | None = None
+    source: str | None = None         # 이 규칙이 정의된 파일
+
+
+def parse_hhmm(v: str) -> time:
+    v = str(v).strip()
+    try:
+        return datetime.strptime(v, "%H:%M").time()
+    except ValueError:
+        raise ValueError(f"시각 형식 오류: '{v}' (HH:MM, 예: 09:30)") from None
+
+
+def generate_times(interval_minutes: int, time_from: str, time_to: str) -> list[str]:
+    """운영 시작~종료 시각(종료 포함, 자정 넘김 가능) 사이를 주기 단위로 나열."""
+    s = parse_hhmm(time_from)
+    e = parse_hhmm(time_to)
+    sm, em = s.hour * 60 + s.minute, e.hour * 60 + e.minute
+    span = (em - sm) % 1440
+    iv = max(1, int(interval_minutes))
+    out = []
+    for k in range(span // iv + 1):
+        m = (sm + k * iv) % 1440
+        hhmm = f"{m // 60:02d}:{m % 60:02d}"
+        if hhmm not in out:
+            out.append(hhmm)
+    return out
+
+
+def _check_times(name: str, times: list[str], load: int | None, lag: int) -> tuple[str, ...]:
+    parsed = sorted({parse_hhmm(t) for t in times})
+    if not parsed:
+        raise ValueError(f"{name}: 인터페이스 시각(times)이 비어 있음")
+    if not load:
+        raise ValueError(f"{name}: times 를 쓰려면 load_minutes(적재 완료 시간)가 필요함")
+    mins = [t.hour * 60 + t.minute for t in parsed]
+    gaps = [((mins[(i + 1) % len(mins)] - m) % 1440) or 1440 for i, m in enumerate(mins)]
+    i = min(range(len(gaps)), key=gaps.__getitem__)
+    if load + lag > gaps[i]:
+        a, b = parsed[i].strftime("%H:%M"), parsed[(i + 1) % len(parsed)].strftime("%H:%M")
+        raise ValueError(f"{name}: {a} 인터페이스의 검증 시각(+{load + lag}분)이 다음 인터페이스 {b} 이후임 "
+                         f"(간격 {gaps[i]}분) → load_minutes/lag_minutes 를 줄이거나 시각을 조정")
+    return tuple(t.strftime("%H:%M") for t in parsed)
 
 
 @dataclass
@@ -106,6 +152,18 @@ class AppConfig:
     path: Path | None = None
     defaults: dict = field(default_factory=dict)
     templates: dict[str, str] = field(default_factory=dict)
+    load_errors: list[str] = field(default_factory=list)
+    watched_files: list[Path] = field(default_factory=list)
+
+    @property
+    def tables_dir(self) -> Path:
+        """등록 화면에서 저장하는 테이블 설정 폴더."""
+        return self.base_dir / "tables"
+
+    def fingerprint(self) -> tuple:
+        """설정 변경 감지용 (파일 목록 + 수정시각)."""
+        files = set(self.watched_files) | set(self.tables_dir.glob("*.yaml"))
+        return tuple(sorted((str(f), f.stat().st_mtime) for f in files if f.exists()))
 
     def find(self, name: str) -> TableRule | None:
         for t in self.tables:
@@ -144,7 +202,13 @@ class AppConfig:
         load = int(load) if load not in (None, "") else None
         # load_minutes 를 쓰면 "적재 완료 후 즉시" 가 기본 (defaults.lag_minutes 는 적용하지 않음)
         lag = int(t.get("lag_minutes", 0 if load else defaults.get("lag_minutes", 5)))
-        if load is not None:
+        times = None
+        if t.get("times"):
+            raw_times = t["times"]
+            if isinstance(raw_times, str):
+                raw_times = [x for x in raw_times.replace(" ", "").split(",") if x]
+            times = _check_times(str(t["name"]).upper(), raw_times, load, lag)
+        elif load is not None:
             if load <= 0 or load > interval:
                 raise ValueError(f"{t['name']}: load_minutes({load}) 는 1 ~ interval_minutes({interval}) 사이여야 함")
             if load < interval and load + lag >= interval:
@@ -171,6 +235,10 @@ class AppConfig:
             normalize=norm,
             enabled=bool(t.get("enabled", True)),
             description=t.get("description", ""),
+            times=times,
+            time_from=t.get("time_from"),
+            time_to=t.get("time_to"),
+            source=t.get("_source"),
         )
 
 
@@ -214,20 +282,40 @@ def load_config(path: str | Path) -> AppConfig:
         defaults=data.get("defaults", {}) or {},
         templates={k: str(v).strip() for k, v in (data.get("load_conditions") or {}).items()},
     )
-    entries = list(data.get("tables") or [])
-    for pattern in data.get("table_files") or []:
+    cfg.watched_files.append(path)
+    entries = [{**t, "_source": str(path)} for t in (data.get("tables") or [])]
+    patterns = data.get("table_files")
+    if patterns is None:
+        patterns = ["tables/*.yaml"]          # 등록 화면 저장 위치 (기본 포함)
+    tolerant: set[int] = set()
+    for pattern in patterns:
         files = sorted(base_dir.glob(pattern))
         if not files and not any(ch in pattern for ch in "*?["):
             raise FileNotFoundError(f"table_files 의 파일이 없음: {base_dir / pattern}")
         for f in files:
-            extra = _expand_env(yaml.safe_load(f.read_text(encoding="utf-8"))) or []
-            entries += extra.get("tables") or [] if isinstance(extra, dict) else extra
+            cfg.watched_files.append(f)
+            try:
+                extra = _expand_env(yaml.safe_load(f.read_text(encoding="utf-8"))) or []
+                items = (extra.get("tables") or []) if isinstance(extra, dict) else extra
+            except Exception as e:  # noqa: BLE001
+                cfg.load_errors.append(f"{f.name}: YAML 오류 - {e}")
+                continue
+            for t in items:
+                tolerant.add(len(entries))
+                entries.append({**t, "_source": str(f)})
 
-    seen = set()
-    for t in entries:
-        rule = cfg.build_rule(t)
-        if rule.name in seen:
-            raise ValueError(f"tables 에 {rule.name} 이(가) 중복 정의됨")
-        seen.add(rule.name)
+    seen: dict[str, str] = {}
+    for i, t in enumerate(entries):
+        try:
+            rule = cfg.build_rule(t)
+            if rule.name in seen:
+                raise ValueError(f"{rule.name} 이(가) 중복 정의됨 ({Path(seen[rule.name]).name}, {Path(t['_source']).name})")
+        except Exception as e:  # noqa: BLE001
+            if i not in tolerant:
+                raise
+            # 등록 파일 하나가 잘못돼도 나머지 검증은 계속
+            cfg.load_errors.append(f"{Path(t['_source']).name}: {e}")
+            continue
+        seen[rule.name] = t["_source"]
         cfg.tables.append(rule)
     return cfg

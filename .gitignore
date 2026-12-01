@@ -4,3 +4,4 @@ results/
 demo/results/
 demo/*.db
 config/config.yaml
+demo/tables/

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import load_config
-from .runner import Runner, window_for
+from .runner import Runner, slot_floor, slot_next, window_for
 
 
 def _dt(s: str) -> datetime:
@@ -129,10 +129,16 @@ def main(argv=None) -> int:
     if a.cmd == "list":
         for t in cfg.tables:
             load = f"(적재 {t.load_minutes}분)" if t.load_minutes else ""
+            if t.times:
+                load += f" 시각 {len(t.times)}개 {t.times[0]}~{t.times[-1]}"
             print(f"{'  ' if t.enabled else '# '}{t.name:<30} mode={t.mode:<11} 주기={t.interval_minutes}분{load} "
                   f"키={','.join(t.keys) or '(없음)'}  {t.description}")
+        for e in cfg.load_errors:
+            print(f"[설정 오류, 건너뜀] {e}")
         return 0
 
+    for e in cfg.load_errors:
+        print(f"[설정 오류, 건너뜀] {e}", file=sys.stderr)
     runner = Runner(cfg)
     try:
         if a.cmd == "check-conn":
@@ -183,14 +189,14 @@ def main(argv=None) -> int:
                 windows = [(ws, we)]
                 mode = a.mode
             else:  # backfill
-                step = timedelta(minutes=rule.interval_minutes)
                 load = timedelta(minutes=rule.load_minutes or rule.interval_minutes)
-                # a.start 를 포함하는 주기부터 시작
-                ws = window_for(rule, a.start + load + timedelta(minutes=rule.lag_minutes))[0]
-                windows = []
+                # a.start 를 포함하는 인터페이스부터 a.end 이전에 끝나는 구간까지
+                ws, windows = slot_floor(rule, a.start), []
+                if ws < a.start:
+                    ws = slot_next(rule, ws)
                 while ws + load <= a.end:
                     windows.append((ws, ws + load))
-                    ws += step
+                    ws = slot_next(rule, ws)
                 mode = None
             for ws, we in windows:
                 run_id, status = runner.run(rule, ws, we, mode=mode, trigger="manual")

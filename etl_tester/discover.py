@@ -141,3 +141,13 @@ def to_yaml(s: Suggestion) -> str:
     if not s.ok:
         lines = [("  # " + ln.strip()) if not ln.strip().startswith("#") else ln for ln in lines]
     return "\n".join(lines)
+
+
+def column_details(src: Source, table: str) -> list[dict] | None:
+    """[{name, type, nullable}] — 테이블이 없으면 None. 카탈로그에 없으면(시노님 등) 타입 없이 컬럼명만."""
+    t = _catalog(src).get(table.strip().upper())
+    if t is None:
+        info = inspect_table(src, table)
+        return None if info is None else [{"name": c, "type": "", "nullable": None} for c in info.columns]
+    cols = inspect(src.engine).get_columns(t, schema=_schema(src))
+    return [{"name": c["name"].upper(), "type": str(c["type"]), "nullable": c.get("nullable")} for c in cols]

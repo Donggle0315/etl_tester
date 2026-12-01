@@ -17,6 +17,7 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "dashboard"))
 
 from etl_tester.config import load_config  # noqa: E402
 
@@ -124,6 +125,11 @@ except Exception as e:  # noqa: BLE001
     st.stop()
 DB = str(cfg.result_db)
 
+if st.session_state.pop("reg_saved_msg", None) is not None:
+    st.toast(st.session_state.pop("reg_saved_text", "저장 완료"), icon="✅")
+for _e in cfg.load_errors:
+    st.sidebar.error(f"설정 오류로 제외: {_e}")
+
 st.sidebar.markdown("### 조회 조건")
 period = st.sidebar.selectbox("기간", ["최근 6시간", "최근 24시간", "최근 7일", "최근 30일", "전체"], index=1)
 hours = {"최근 6시간": 6, "최근 24시간": 24, "최근 7일": 168, "최근 30일": 720}.get(period)
@@ -151,7 +157,8 @@ if not runs.empty:
 st.title("🧪 ETL 검증 대시보드")
 st.caption(f"기존 ETL ↔ 신규 ETL 적재 결과 비교 · 결과 DB: `{DB}` · 조회 시각 {datetime.now():%Y-%m-%d %H:%M:%S}")
 
-tab_overview, tab_trend, tab_runs, tab_manual = st.tabs(["📋 테이블 현황", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행"])
+tab_overview, tab_trend, tab_runs, tab_manual, tab_reg = st.tabs(
+    ["📋 테이블 현황", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행", "🗂️ 테이블 등록"])
 
 # --------------------------------------------------------------------------- #
 # 테이블 현황
@@ -341,6 +348,9 @@ with tab_manual:
     st.markdown("특정 테이블·기간을 즉시 검증합니다. (결과는 `manual` 로 기록)")
     from etl_tester.runner import Runner, window_for  # 지연 import
 
+    if not all_tables:
+        st.info("등록된 테이블이 없습니다. '테이블 등록' 탭에서 먼저 등록하세요.")
+        st.stop()
     c1, c2 = st.columns(2)
     t_name = c1.selectbox("테이블", all_tables)
     rule = cfg.table(t_name)
@@ -362,3 +372,17 @@ with tab_manual:
         st.cache_data.clear()
         (st.success if status == "PASS" else st.warning if status == "WARN" else st.error)(
             f"{badge(status)} · run_id {run_id} — '실행 이력 · 상세' 탭에서 확인하세요.")
+
+# --------------------------------------------------------------------------- #
+# 테이블 등록
+# --------------------------------------------------------------------------- #
+with tab_reg:
+    from register import render as render_register  # noqa: E402
+
+    def _on_saved(msg: str) -> None:
+        get_config.clear()
+        st.session_state["reg_saved_msg"] = True
+        st.session_state["reg_saved_text"] = msg
+        st.rerun()
+
+    render_register(cfg, cfg_path, _on_saved)
