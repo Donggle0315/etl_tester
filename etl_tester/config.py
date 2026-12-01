@@ -1,0 +1,165 @@
+"""설정 파일(YAML) 로딩.
+
+config.yaml 구조는 config/config.example.yaml 참고.
+비밀번호 등은 ${ENV_VAR} 형태로 환경변수에서 치환된다.
+"""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import yaml
+
+_ENV_RE = re.compile(r"\$\{(\w+)\}")
+
+VALID_MODES = ("incremental", "full", "count")
+
+
+def _expand_env(value):
+    if isinstance(value, str):
+        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), value)
+    if isinstance(value, dict):
+        return {k: _expand_env(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_env(v) for v in value]
+    return value
+
+
+@dataclass(frozen=True)
+class Normalize:
+    """두 DB 값 비교 전 적용하는 정규화 규칙."""
+
+    strip_strings: bool = True          # CHAR 패딩/앞뒤 공백 무시
+    empty_string_as_null: bool = True   # '' 과 NULL 동일 취급 (Oracle 특성)
+    float_precision: int | None = 6     # 숫자 비교 소수 자릿수 (None = 그대로)
+    datetime_precision: str = "seconds"  # micro | seconds | minutes | days
+    case_insensitive: bool = False      # 문자열 대소문자 무시
+
+
+@dataclass(frozen=True)
+class Connection:
+    url: str
+    schema: str | None = None
+
+
+@dataclass(frozen=True)
+class TableRule:
+    name: str
+    keys: tuple[str, ...]
+    mode: str = "incremental"
+    interval_minutes: int = 60
+    anchor: str = "00:00"             # 윈도우 기준 시각 (일배치 02:00 기준 등)
+    lag_minutes: int = 5              # 윈도우 종료 후 대기시간 (두 ETL 모두 끝날 때까지)
+    legacy_condition: str | None = None
+    new_condition: str | None = None
+    filter: str | None = None         # 양쪽 공통 추가 조건 (모든 모드)
+    compare_columns: tuple[str, ...] | None = None
+    exclude_columns: tuple[str, ...] = ()
+    full_interval_minutes: int | None = None  # incremental 테이블의 주기적 전체비교
+    max_diff_rows: int = 1000
+    normalize: Normalize = field(default_factory=Normalize)
+    enabled: bool = True
+    description: str = ""
+
+
+@dataclass
+class AppConfig:
+    legacy: Connection
+    new: Connection
+    result_db: Path
+    tables: list[TableRule]
+    oracle_client_lib: str | None = None
+    base_dir: Path = Path(".")
+
+    def table(self, name: str) -> TableRule:
+        for t in self.tables:
+            if t.name.upper() == name.upper():
+                return t
+        raise KeyError(f"설정에 없는 테이블: {name}")
+
+
+def _upper_list(v) -> tuple[str, ...]:
+    if v is None:
+        return ()
+    if isinstance(v, str):
+        v = [v]
+    return tuple(str(x).strip().upper() for x in v)
+
+
+def _resolve_condition(raw, templates: dict[str, str]) -> str | None:
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    return templates.get(raw, raw)
+
+
+def load_config(path: str | Path) -> AppConfig:
+    path = Path(path).resolve()
+    base_dir = path.parent
+    raw = path.read_text(encoding="utf-8").replace("${CONFIG_DIR}", base_dir.as_posix())
+    data = _expand_env(yaml.safe_load(raw))
+
+    conns = data["connections"]
+    legacy = Connection(conns["legacy"]["url"], conns["legacy"].get("schema"))
+    new = Connection(conns["new"]["url"], conns["new"].get("schema"))
+
+    result_db = Path(data.get("result_db", "results/etl_results.db"))
+    if not result_db.is_absolute():
+        result_db = (base_dir / result_db).resolve()
+
+    defaults = data.get("defaults", {}) or {}
+    templates = {k: str(v).strip() for k, v in (data.get("load_conditions") or {}).items()}
+    default_norm = Normalize(**(defaults.get("normalize") or {}))
+    default_excl = _upper_list(defaults.get("exclude_columns"))
+
+    tables: list[TableRule] = []
+    for t in data.get("tables", []):
+        cond = t.get("load_condition")
+        if isinstance(cond, dict):
+            legacy_cond = _resolve_condition(cond.get("legacy"), templates)
+            new_cond = _resolve_condition(cond.get("new"), templates)
+        else:
+            legacy_cond = new_cond = _resolve_condition(cond, templates)
+
+        norm = default_norm
+        if t.get("normalize"):
+            norm = replace(default_norm, **t["normalize"])
+
+        mode = t.get("mode", defaults.get("mode", "incremental"))
+        if mode not in VALID_MODES:
+            raise ValueError(f"{t['name']}: mode 는 {VALID_MODES} 중 하나여야 함 (입력: {mode})")
+        if mode == "incremental" and not (legacy_cond and new_cond):
+            raise ValueError(f"{t['name']}: incremental 모드는 load_condition 이 필요함")
+
+        compare_cols = t.get("compare_columns")
+        tables.append(
+            TableRule(
+                name=str(t["name"]).upper(),
+                keys=_upper_list(t.get("keys")),
+                mode=mode,
+                interval_minutes=int(t.get("interval_minutes", defaults.get("interval_minutes", 60))),
+                anchor=str(t.get("anchor", defaults.get("anchor", "00:00"))),
+                lag_minutes=int(t.get("lag_minutes", defaults.get("lag_minutes", 5))),
+                legacy_condition=legacy_cond,
+                new_condition=new_cond,
+                filter=t.get("filter"),
+                compare_columns=_upper_list(compare_cols) if compare_cols else None,
+                exclude_columns=default_excl + _upper_list(t.get("exclude_columns")),
+                full_interval_minutes=t.get("full_interval_minutes"),
+                max_diff_rows=int(t.get("max_diff_rows", defaults.get("max_diff_rows", 1000))),
+                normalize=norm,
+                enabled=bool(t.get("enabled", True)),
+                description=t.get("description", ""),
+            )
+        )
+
+    return AppConfig(
+        legacy=legacy,
+        new=new,
+        result_db=result_db,
+        tables=tables,
+        oracle_client_lib=data.get("oracle_client_lib"),
+        base_dir=base_dir,
+    )

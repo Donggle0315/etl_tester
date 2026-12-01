@@ -1,0 +1,346 @@
+"""ETL 검증 대시보드 (Streamlit)
+
+  streamlit run dashboard/app.py -- --config config/config.yaml
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from datetime import datetime, time, timedelta
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from etl_tester.config import load_config  # noqa: E402
+
+# 상태 색상: 예약된 status 팔레트 (항상 아이콘 + 라벨과 함께 사용)
+STATUS = {
+    "PASS": ("#0aac23", "✅"),
+    "WARN": ("#fbb315", "⚠️"),
+    "FAIL": ("#dc3c3d", "❌"),
+    "ERROR": ("#f18a59", "🛑"),
+}
+STATUS_ORDER = ["PASS", "WARN", "FAIL", "ERROR"]
+SEVERITY = {"PASS": 0, "WARN": 1, "ERROR": 2, "FAIL": 3}
+
+# 차이 유형: 범주형 팔레트, 고정 순서
+DIFF_TYPES = [
+    ("missing_in_new", "누락(신규 없음)", "#257de0"),
+    ("extra_in_new", "신규에만 존재", "#f47230"),
+    ("value_diff", "값 불일치(행)", "#00b894"),
+    ("dup_key", "키 중복", "#f2a600"),
+    ("count_diff", "건수 불일치", "#ee7fac"),
+    ("schema_diff", "컬럼 차이", "#008a17"),
+    ("load_only_legacy", "신규 미적재(경고)", "#6a4ce2"),
+    ("load_only_new", "기존 미적재(경고)", "#ec4647"),
+]
+DIFF_LABEL = {
+    "MISSING_IN_NEW": "누락(신규 없음)", "EXTRA_IN_NEW": "신규에만 존재", "VALUE_DIFF": "값 불일치",
+    "DUP_KEY": "키 중복", "COUNT_DIFF": "건수 불일치", "SCHEMA_DIFF": "컬럼 차이",
+    "LOAD_ONLY_LEGACY": "신규 미적재(경고)", "LOAD_ONLY_NEW": "기존 미적재(경고)",
+}
+
+st.set_page_config(page_title="ETL 검증 대시보드", page_icon="🧪", layout="wide")
+
+
+# --------------------------------------------------------------------------- #
+def _cli_config() -> str:
+    p = argparse.ArgumentParser()
+    import os
+
+    p.add_argument("--config", default=os.environ.get("ETL_TESTER_CONFIG", str(ROOT / "config" / "config.yaml")))
+    a, _ = p.parse_known_args(sys.argv[1:])
+    return a.config
+
+
+@st.cache_resource
+def get_config(path: str):
+    return load_config(path)
+
+
+@st.cache_data(ttl=20)
+def load_runs(db: str, since: str | None) -> pd.DataFrame:
+    with sqlite3.connect(db) as c:
+        q = "SELECT * FROM runs" + (" WHERE started_at >= ?" if since else "") + " ORDER BY run_id DESC"
+        df = pd.read_sql_query(q, c, params=[since] if since else None)
+    for col in ("win_start", "win_end", "started_at", "finished_at"):
+        df[col] = pd.to_datetime(df[col])
+    return df
+
+
+@st.cache_data(ttl=20)
+def load_diffs(db: str, run_id: int) -> pd.DataFrame:
+    with sqlite3.connect(db) as c:
+        return pd.read_sql_query("SELECT * FROM diffs WHERE run_id = ?", c, params=[run_id])
+
+
+def badge(s: str) -> str:
+    return f"{STATUS[s][1]} {s}" if s in STATUS else s
+
+
+def style_status(df: pd.DataFrame, col: str = "상태"):
+    def color(v):
+        for k, (hexc, _) in STATUS.items():
+            if isinstance(v, str) and v.endswith(k):
+                return f"background-color: {hexc}33; font-weight: 600"
+        return ""
+    return df.style.map(color, subset=[col])
+
+
+def plot_layout(fig: go.Figure, height: int = 320) -> go.Figure:
+    fig.update_layout(
+        height=height, margin=dict(l=8, r=8, t=8, b=8),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        hoverlabel=dict(namelength=-1),
+    )
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(gridcolor="rgba(128,128,128,0.15)", zeroline=False)
+    return fig
+
+
+# --------------------------------------------------------------------------- #
+cfg_path = st.sidebar.text_input("설정 파일", _cli_config())
+try:
+    cfg = get_config(cfg_path)
+except Exception as e:  # noqa: BLE001
+    st.error(f"설정 파일을 읽을 수 없습니다: {e}")
+    st.stop()
+DB = str(cfg.result_db)
+
+st.sidebar.markdown("### 조회 조건")
+period = st.sidebar.selectbox("기간", ["최근 6시간", "최근 24시간", "최근 7일", "최근 30일", "전체"], index=1)
+hours = {"최근 6시간": 6, "최근 24시간": 24, "최근 7일": 168, "최근 30일": 720}.get(period)
+since = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S") if hours else None
+
+if not Path(DB).exists():
+    st.info("아직 검증 결과가 없습니다. `python -m etl_tester run ...` 또는 `schedule` 을 먼저 실행하세요.")
+    runs = pd.DataFrame()
+else:
+    runs = load_runs(DB, since)
+
+all_tables = [t.name for t in cfg.tables]
+sel_tables = st.sidebar.multiselect("테이블", all_tables, placeholder="전체")
+sel_status = st.sidebar.multiselect("상태", STATUS_ORDER, placeholder="전체")
+if st.sidebar.button("🔄 새로고침", width="stretch"):
+    st.cache_data.clear()
+    st.rerun()
+
+if not runs.empty:
+    if sel_tables:
+        runs = runs[runs.table_name.isin(sel_tables)]
+    if sel_status:
+        runs = runs[runs.status.isin(sel_status)]
+
+st.title("🧪 ETL 검증 대시보드")
+st.caption(f"기존 ETL ↔ 신규 ETL 적재 결과 비교 · 결과 DB: `{DB}` · 조회 시각 {datetime.now():%Y-%m-%d %H:%M:%S}")
+
+tab_overview, tab_trend, tab_runs, tab_manual = st.tabs(["📋 테이블 현황", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행"])
+
+# --------------------------------------------------------------------------- #
+# 테이블 현황
+# --------------------------------------------------------------------------- #
+with tab_overview:
+    if runs.empty:
+        st.info("조회 조건에 해당하는 실행 결과가 없습니다.")
+    else:
+        latest = runs.sort_values("run_id").groupby(["table_name", "mode"]).tail(1)
+        n_tables = latest.table_name.nunique()
+        latest_fail = latest[latest.status.isin(["FAIL", "ERROR"])].table_name.nunique()
+        pass_rate = (runs.status == "PASS").mean() * 100
+
+        k = st.columns(6)
+        k[0].metric("검증 테이블", f"{n_tables} / {len(all_tables)}")
+        k[1].metric("최신 기준 실패 테이블", latest_fail)
+        k[2].metric("실행 수", f"{len(runs):,}")
+        k[3].metric("PASS 비율", f"{pass_rate:.1f}%")
+        k[4].metric("누락 건 합계", f"{int(runs.missing_in_new.sum()):,}")
+        k[5].metric("값 불일치 행 합계", f"{int(runs.value_diff.sum()):,}")
+
+        st.subheader("테이블별 최신 결과")
+        show = latest.sort_values(["status", "table_name"], key=lambda s: s.map(SEVERITY) if s.name == "status" else s,
+                                  ascending=[False, True])
+        view = pd.DataFrame({
+            "상태": show.status.map(badge),
+            "테이블": show.table_name,
+            "모드": show["mode"],
+            "윈도우": show.win_start.dt.strftime("%m-%d %H:%M") + " ~ " + show.win_end.dt.strftime("%m-%d %H:%M"),
+            "기존 건수": show.legacy_rows, "신규 건수": show.new_rows,
+            "일치": show.matched, "누락": show.missing_in_new, "신규만": show.extra_in_new,
+            "값불일치": show.value_diff, "키중복": show.dup_key, "건수차": show.count_diff,
+            "경고": show.load_only_legacy + show.load_only_new,
+            "실행시각": show.started_at.dt.strftime("%m-%d %H:%M:%S"),
+            "메시지": show.message,
+            "run_id": show.run_id,
+        })
+        st.dataframe(style_status(view), hide_index=True, width="stretch")
+
+        st.subheader("테이블 × 시간 상태 맵")
+        st.caption("각 칸은 해당 시간대 실행 중 가장 나쁜 상태입니다. 칸에 마우스를 올리면 상세를 볼 수 있습니다.")
+        span_h = (runs.win_end.max() - runs.win_end.min()).total_seconds() / 3600
+        freq = "10min" if span_h <= 8 else "h" if span_h <= 72 else "D"
+        hm = runs.assign(bucket=runs.win_end.dt.floor(freq), sev=runs.status.map(SEVERITY))
+        agg = hm.groupby(["table_name", "bucket"]).agg(sev=("sev", "max"), n=("run_id", "count")).reset_index()
+        piv = agg.pivot(index="table_name", columns="bucket", values="sev")
+        cnt = agg.pivot(index="table_name", columns="bucket", values="n")
+        inv = {v: k for k, v in SEVERITY.items()}
+        text = piv.map(lambda v: "" if pd.isna(v) else badge(inv[int(v)]))
+        # 이산 색상 스케일 (PASS, WARN, ERROR, FAIL)
+        cols = [STATUS["PASS"][0], STATUS["WARN"][0], STATUS["ERROR"][0], STATUS["FAIL"][0]]
+        scale = []
+        for i, c in enumerate(cols):
+            scale += [[i / 4, c], [(i + 1) / 4, c]]
+        fig = go.Figure(go.Heatmap(
+            z=piv.values, x=piv.columns, y=piv.index, zmin=-0.5, zmax=3.5, colorscale=scale,
+            showscale=False, xgap=2, ygap=2, customdata=text.values,
+            text=cnt.fillna(0).astype(int).values,
+            hovertemplate="<b>%{y}</b><br>%{x}<br>%{customdata} · 실행 %{text}회<extra></extra>",
+        ))
+        st.plotly_chart(plot_layout(fig, height=max(180, 36 * len(piv) + 60)), width="stretch")
+        st.caption(" · ".join(f"{STATUS[s][1]} {s}" for s in STATUS_ORDER))
+
+# --------------------------------------------------------------------------- #
+# 추이
+# --------------------------------------------------------------------------- #
+with tab_trend:
+    if runs.empty:
+        st.info("조회 조건에 해당하는 실행 결과가 없습니다.")
+    else:
+        span_h = (runs.started_at.max() - runs.started_at.min()).total_seconds() / 3600
+        freq = st.radio("집계 단위", ["10분", "1시간", "1일"], index=1 if span_h <= 72 else 2, horizontal=True)
+        f = {"10분": "10min", "1시간": "h", "1일": "D"}[freq]
+        tr = runs.assign(bucket=runs.win_end.dt.floor(f))
+
+        st.subheader("상태별 실행 수")
+        g = tr.groupby(["bucket", "status"]).size().unstack(fill_value=0)
+        fig = go.Figure()
+        for s in STATUS_ORDER:
+            if s in g:
+                fig.add_bar(x=g.index, y=g[s], name=f"{STATUS[s][1]} {s}", marker_color=STATUS[s][0],
+                            marker_line=dict(width=1, color="rgba(255,255,255,0.9)"),
+                            hovertemplate=f"%{{x}}<br>{s}: %{{y}}회<extra></extra>")
+        fig.update_layout(barmode="stack", bargap=0.25)
+        st.plotly_chart(plot_layout(fig), width="stretch")
+
+        st.subheader("유형별 차이 건수")
+        g2 = tr.groupby("bucket")[[c for c, _, _ in DIFF_TYPES]].sum()
+        g2 = g2.loc[:, g2.sum() > 0]
+        if g2.empty:
+            st.success("기간 내 차이가 없습니다.")
+        else:
+            fig = go.Figure()
+            for col, label, color in DIFF_TYPES:
+                if col in g2:
+                    fig.add_bar(x=g2.index, y=g2[col], name=label, marker_color=color,
+                                marker_line=dict(width=1, color="rgba(255,255,255,0.9)"),
+                                hovertemplate=f"%{{x}}<br>{label}: %{{y:,}}건<extra></extra>")
+            fig.update_layout(barmode="stack", bargap=0.25)
+            st.plotly_chart(plot_layout(fig), width="stretch")
+
+        st.subheader("테이블별 누적 차이 (기간 합계)")
+        by_t = runs.groupby("table_name")[[c for c, _, _ in DIFF_TYPES]].sum()
+        by_t = by_t.rename(columns={c: l for c, l, _ in DIFF_TYPES})
+        by_t = by_t.loc[by_t.sum(axis=1).sort_values(ascending=False).index]
+        st.dataframe(by_t, width="stretch")
+
+# --------------------------------------------------------------------------- #
+# 실행 이력 · 상세
+# --------------------------------------------------------------------------- #
+with tab_runs:
+    if runs.empty:
+        st.info("조회 조건에 해당하는 실행 결과가 없습니다.")
+    else:
+        only_bad = st.toggle("실패·경고만 보기", value=True)
+        hist = runs[runs.status != "PASS"] if only_bad else runs
+        hv = pd.DataFrame({
+            "run_id": hist.run_id,
+            "상태": hist.status.map(badge),
+            "테이블": hist.table_name, "모드": hist["mode"], "실행구분": hist.trigger,
+            "윈도우 시작": hist.win_start, "윈도우 종료": hist.win_end,
+            "기존": hist.legacy_rows, "신규": hist.new_rows, "일치": hist.matched,
+            "누락": hist.missing_in_new, "신규만": hist.extra_in_new, "값불일치": hist.value_diff,
+            "키중복": hist.dup_key, "건수차": hist.count_diff,
+            "경고": hist.load_only_legacy + hist.load_only_new,
+            "소요(초)": hist.duration_sec, "메시지": hist.message,
+        })
+        st.caption("행을 선택하면 아래에 상세 차이가 표시됩니다.")
+        ev = st.dataframe(style_status(hv), hide_index=True, width="stretch", height=320,
+                          on_select="rerun", selection_mode="single-row",
+                          column_config={"윈도우 시작": st.column_config.DatetimeColumn(format="MM-DD HH:mm"),
+                                         "윈도우 종료": st.column_config.DatetimeColumn(format="MM-DD HH:mm")})
+        rows = ev.selection.rows if ev and ev.selection else []
+        if rows:
+            run = hist.iloc[rows[0]]
+            st.divider()
+            st.subheader(f"{badge(run.status)} · {run.table_name} · run_id {run.run_id}")
+            st.write(f"윈도우 **{run.win_start:%Y-%m-%d %H:%M} ~ {run.win_end:%Y-%m-%d %H:%M}** · 모드 `{run['mode']}`"
+                     f" · 기존 {run.legacy_rows:,}건 / 신규 {run.new_rows:,}건")
+            if run.message:
+                (st.error if run.status == "ERROR" else st.info)(run.message)
+            d = load_diffs(DB, int(run.run_id))
+            if d.empty:
+                st.success("저장된 차이 내역이 없습니다.")
+            else:
+                keys = d.key_json.map(lambda s: json.loads(s) if s else {})
+                kdf = pd.json_normalize(keys.tolist()).add_prefix("KEY.")
+                detail = pd.concat([d.diff_type.map(DIFF_LABEL).rename("유형").reset_index(drop=True), kdf,
+                                    d[["column_name", "legacy_value", "new_value"]].reset_index(drop=True)
+                                    .rename(columns={"column_name": "컬럼", "legacy_value": "기존 값",
+                                                     "new_value": "신규 값"})], axis=1)
+                c1, c2 = st.columns([1, 2])
+                with c1:
+                    st.markdown("**유형별 건수**")
+                    st.dataframe(detail.유형.value_counts().rename("건수"), width="stretch")
+                    vd = d[d.diff_type == "VALUE_DIFF"].column_name.value_counts()
+                    if not vd.empty:
+                        st.markdown("**값 불일치 컬럼**")
+                        fig = go.Figure(go.Bar(x=vd.values[::-1], y=vd.index[::-1], orientation="h",
+                                               marker_color="#00b894",
+                                               hovertemplate="%{y}: %{x}건<extra></extra>"))
+                        fig.update_layout(bargap=0.3)
+                        st.plotly_chart(plot_layout(fig, height=max(140, 30 * len(vd) + 40)),
+                                        width="stretch")
+                with c2:
+                    types = st.multiselect("유형 필터", sorted(detail.유형.unique()), placeholder="전체")
+                    dv = detail[detail.유형.isin(types)] if types else detail
+                    st.dataframe(dv, hide_index=True, width="stretch", height=360)
+                    st.download_button("⬇️ CSV 다운로드", dv.to_csv(index=False).encode("utf-8-sig"),
+                                       file_name=f"diff_{run.table_name}_{run.run_id}.csv", mime="text/csv")
+                if run.diff_truncated:
+                    st.warning("차이가 max_diff_rows 를 넘어 일부만 저장되었습니다. 건수는 전체 기준입니다.")
+
+# --------------------------------------------------------------------------- #
+# 수동 실행
+# --------------------------------------------------------------------------- #
+with tab_manual:
+    st.markdown("특정 테이블·기간을 즉시 검증합니다. (결과는 `manual` 로 기록)")
+    from etl_tester.runner import Runner, window_for  # 지연 import
+
+    c1, c2 = st.columns(2)
+    t_name = c1.selectbox("테이블", all_tables)
+    rule = cfg.table(t_name)
+    mode = c2.selectbox("모드", ["incremental", "full", "count"], index=["incremental", "full", "count"].index(rule.mode))
+    ws, we = window_for(rule, datetime.now())
+    c3, c4 = st.columns(2)
+    d1 = c3.date_input("시작일", ws.date())
+    t1 = c3.time_input("시작시각", ws.time(), step=600)
+    d2 = c4.date_input("종료일", we.date())
+    t2 = c4.time_input("종료시각", we.time(), step=600)
+    st.caption(f"적재 조건(legacy): `{rule.legacy_condition}` · 공통 필터: `{rule.filter or '-'}` · 키: `{', '.join(rule.keys) or '없음'}`")
+    if st.button("검증 실행", type="primary"):
+        r = Runner(cfg)
+        try:
+            with st.spinner("검증 중..."):
+                run_id, status = r.run(rule, datetime.combine(d1, t1), datetime.combine(d2, t2), mode=mode, trigger="manual")
+        finally:
+            r.close()
+        st.cache_data.clear()
+        (st.success if status == "PASS" else st.warning if status == "WARN" else st.error)(
+            f"{badge(status)} · run_id {run_id} — '실행 이력 · 상세' 탭에서 확인하세요.")

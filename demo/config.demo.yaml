@@ -1,0 +1,51 @@
+# 데모 설정 (SQLite). 실제 환경 설정은 config/config.example.yaml 참고.
+connections:
+  legacy:
+    url: "sqlite:///${CONFIG_DIR}/legacy.db"
+  new:
+    url: "sqlite:///${CONFIG_DIR}/new.db"
+
+result_db: results/etl_results.db
+
+defaults:
+  lag_minutes: 0
+  exclude_columns: [IF_FLAG, IF_DATE, INTERFACE_DATE]
+  normalize:
+    strip_strings: true
+    empty_string_as_null: true
+    float_precision: 4
+
+load_conditions:
+  if_date: "IF_DATE >= :win_start AND IF_DATE < :win_end"
+  interface_date: "INTERFACE_DATE >= :win_start AND INTERFACE_DATE < :win_end"
+  if_flag: "IF_FLAG = 'Y'"
+
+tables:
+  - name: TB_ORDER
+    description: 주문 (10분, upsert)
+    keys: [ORDER_ID]
+    mode: incremental
+    interval_minutes: 10
+    load_condition: if_date
+    full_interval_minutes: 360
+
+  - name: TB_ORDER_ITEM
+    description: 주문상세 (1시간, delete&insert)
+    keys: [ORDER_ID, LINE_NO]
+    mode: incremental
+    interval_minutes: 60
+    load_condition: interface_date
+
+  - name: TB_CUSTOMER
+    description: 고객 (일배치, IF_FLAG)
+    keys: [CUST_ID]
+    mode: incremental
+    interval_minutes: 1440
+    load_condition: if_flag
+
+  - name: TB_EVENT_LOG
+    description: 이벤트로그 (키 없음, 건수)
+    keys: []
+    mode: count
+    interval_minutes: 60
+    load_condition: "LOG_DT >= :win_start AND LOG_DT < :win_end"

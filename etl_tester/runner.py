@@ -1,0 +1,159 @@
+"""테이블 단위 검증 실행 + 적재주기 기반 스케줄러."""
+from __future__ import annotations
+
+import logging
+import time
+import traceback
+from datetime import datetime, timedelta
+
+from .compare import CompareResult, Diff, RowSet, compare_keyed, compare_keyless, resolve_columns
+from .config import AppConfig, TableRule
+from .db import Source, init_oracle_client
+from .store import ResultStore
+
+log = logging.getLogger("etl_tester")
+
+
+# --------------------------------------------------------------------------- #
+# 윈도우 계산
+# --------------------------------------------------------------------------- #
+def window_for(rule: TableRule, now: datetime, interval_minutes: int | None = None) -> tuple[datetime, datetime]:
+    """now 기준으로 검증 가능한(=lag 가 지난) 가장 최근 적재 윈도우 [start, end)."""
+    interval = timedelta(minutes=interval_minutes or rule.interval_minutes)
+    hh, mm = (int(x) for x in rule.anchor.split(":"))
+    anchor = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    t = now - timedelta(minutes=rule.lag_minutes)
+    steps = (t - anchor) // interval          # 음수도 floor 처리됨
+    end = anchor + steps * interval
+    return end - interval, end
+
+
+def due_windows(rule: TableRule, now: datetime, last_end: datetime | None,
+                interval_minutes: int | None = None, max_catchup: int = 3) -> list[tuple[datetime, datetime]]:
+    """아직 검증하지 않은 윈도우 목록 (최대 max_catchup 개, 오래된 순)."""
+    interval = timedelta(minutes=interval_minutes or rule.interval_minutes)
+    start, end = window_for(rule, now, interval_minutes)
+    wins = []
+    while (last_end is None or end > last_end) and len(wins) < max_catchup:
+        wins.append((start, end))
+        if last_end is None:
+            break
+        start, end = start - interval, end - interval
+    return list(reversed(wins))
+
+
+# --------------------------------------------------------------------------- #
+# 실행
+# --------------------------------------------------------------------------- #
+class Runner:
+    def __init__(self, cfg: AppConfig):
+        self.cfg = cfg
+        init_oracle_client(cfg.oracle_client_lib)
+        self.legacy = Source("legacy", cfg.legacy)
+        self.new = Source("new", cfg.new)
+        self.store = ResultStore(cfg.result_db)
+
+    def close(self) -> None:
+        self.legacy.dispose()
+        self.new.dispose()
+
+    def _verify(self, rule: TableRule, mode: str, win_start: datetime, win_end: datetime) -> CompareResult:
+        window = {"win_start": win_start, "win_end": win_end, "run_time": datetime.now()}
+        res = CompareResult(max_diff_rows=rule.max_diff_rows)
+        T = rule.name
+
+        if mode == "count":
+            conds_l = [rule.legacy_condition, rule.filter]
+            conds_n = [rule.new_condition, rule.filter]
+            res.legacy_rows = self.legacy.count(T, conds_l, window)
+            res.new_rows = self.new.count(T, conds_n, window)
+            if res.legacy_rows != res.new_rows:
+                res.add(Diff("COUNT_DIFF", None, "COUNT(*)", str(res.legacy_rows), str(res.new_rows)))
+            else:
+                res.counts["MATCH"] = res.legacy_rows
+            return res
+
+        incremental = mode == "incremental"
+        conds_l = [rule.legacy_condition if incremental else None, rule.filter]
+        conds_n = [rule.new_condition if incremental else None, rule.filter]
+        cols_req = list(dict.fromkeys(rule.keys + rule.compare_columns)) if rule.compare_columns else None
+
+        l_cols, l_rows = self.legacy.fetch(T, conds_l, window, cols_req)
+        n_cols, n_rows = self.new.fetch(T, conds_n, window, cols_req)
+        res.legacy_rows, res.new_rows = len(l_rows), len(n_rows)
+        cols = resolve_columns(l_cols, n_cols, rule.keys, rule.compare_columns, rule.exclude_columns, res)
+
+        if not rule.keys:
+            compare_keyless(cols, l_cols, l_rows, n_cols, n_rows, rule.normalize, res)
+            if incremental:
+                res.message = "키 미지정: 적재 윈도우 내 행만 다중집합 비교"
+            return res
+
+        lrs = RowSet(l_cols, l_rows, rule.keys, rule.normalize)
+        nrs = RowSet(n_cols, n_rows, rule.keys, rule.normalize)
+
+        if not incremental:
+            compare_keyed(rule.keys, cols, lrs, nrs, res)
+            return res
+
+        # 증분: 한쪽 윈도우에만 나타난 키는 상대 DB 에서 (적재조건 없이) 다시 조회
+        touched_l, touched_n = set(lrs.by_key), set(nrs.by_key)
+        only_l = touched_l - touched_n
+        only_n = touched_n - touched_l
+        if only_l:
+            c, r = self.new.fetch_by_keys(T, rule.keys, [lrs.raw_key[k] for k in only_l], rule.filter, window, cols_req)
+            nrs.merge(RowSet(c, r, rule.keys, rule.normalize))
+        if only_n:
+            c, r = self.legacy.fetch_by_keys(T, rule.keys, [nrs.raw_key[k] for k in only_n], rule.filter, window, cols_req)
+            lrs.merge(RowSet(c, r, rule.keys, rule.normalize))
+        compare_keyed(rule.keys, cols, lrs, nrs, res, touched_l, touched_n)
+        return res
+
+    def run(self, rule: TableRule, win_start: datetime, win_end: datetime, *, mode: str | None = None,
+            trigger: str = "manual") -> tuple[int, str]:
+        mode = mode or rule.mode
+        started = datetime.now()
+        try:
+            res = self._verify(rule, mode, win_start, win_end)
+            status = res.status
+            msg = res.message + (" | 상세 diff 일부만 저장됨" if res.diff_truncated else "")
+            run_id = self.store.save(table=rule.name, mode=mode, trigger=trigger, win_start=win_start,
+                                     win_end=win_end, started_at=started, finished_at=datetime.now(),
+                                     status=status, result=res, message=msg.strip(" |"))
+            log.info("[%s] %s %s~%s → %s (legacy=%d new=%d %s)", rule.name, mode, win_start, win_end,
+                     status, res.legacy_rows, res.new_rows,
+                     {k: v for k, v in res.counts.items() if v})
+        except Exception as e:  # noqa: BLE001
+            status = "ERROR"
+            log.error("[%s] 검증 오류: %s\n%s", rule.name, e, traceback.format_exc())
+            run_id = self.store.save(table=rule.name, mode=mode, trigger=trigger, win_start=win_start,
+                                     win_end=win_end, started_at=started, finished_at=datetime.now(),
+                                     status=status, message=f"{type(e).__name__}: {e}")
+        return run_id, status
+
+    # ------------------------------------------------------------------ #
+    def tick(self, now: datetime | None = None) -> int:
+        """도래한 검증 윈도우를 모두 실행. 실행 건수 반환."""
+        now = now or datetime.now()
+        done = 0
+        for rule in self.cfg.tables:
+            if not rule.enabled:
+                continue
+            jobs = [(rule.mode, None)]
+            if rule.mode == "incremental" and rule.full_interval_minutes:
+                jobs.append(("full", int(rule.full_interval_minutes)))
+            for mode, interval in jobs:
+                last = self.store.last_window_end(rule.name, mode)
+                for ws, we in due_windows(rule, now, last, interval):
+                    self.run(rule, ws, we, mode=mode, trigger="schedule")
+                    done += 1
+        return done
+
+    def serve(self, poll_seconds: int = 30) -> None:
+        log.info("스케줄러 시작: 테이블 %d개, poll=%ss", len(self.cfg.tables), poll_seconds)
+        while True:
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001
+                log.exception("스케줄 루프 오류")
+            time.sleep(poll_seconds)

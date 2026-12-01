@@ -1,0 +1,91 @@
+# ETL 검증 자동화 (기존 ETL ↔ 신규 ETL)
+
+같은 원천에서 데이터를 읽어 **기존 ETL DB**와 **신규 ETL DB**에 각각 적재한 결과를 테이블 단위로 비교합니다.
+누락, 값 변경, 중복, 삭제 누락을 찾아 결과를 저장하고 대시보드로 보여줍니다.
+
+```
+기존 ETL DB ─┐
+             ├─▶ 비교 엔진 (etl_tester) ─▶ results/etl_results.db ─▶ 대시보드 (Streamlit)
+신규 ETL DB ─┘     · 적재주기마다 자동 실행 (schedule)
+                  · 수동/기간 재검증 (run / backfill)
+```
+
+## 빠른 시작 (데모)
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python demo/make_demo.py                       # 샘플 legacy.db / new.db 생성
+.venv/bin/python -m etl_tester -c demo/config.demo.yaml backfill \
+    --table TB_ORDER --table TB_ORDER_ITEM --table TB_EVENT_LOG \
+    --start "$(date -v-6H '+%Y-%m-%d %H:00')" --end "$(date '+%Y-%m-%d %H:%M')"
+.venv/bin/python -m etl_tester -c demo/config.demo.yaml run --table TB_CUSTOMER --mode full
+.venv/bin/streamlit run dashboard/app.py -- --config demo/config.demo.yaml
+```
+
+## 실제 환경 적용
+
+1. `cp config/config.example.yaml config/config.yaml` 후 DB 접속 정보와 테이블 목록을 작성합니다.
+2. 비밀번호는 환경변수로 넣습니다: `export LEGACY_DB_PW=... NEW_DB_PW=...`
+3. 접속 확인: `python -m etl_tester check-conn`
+4. 테이블 1개 시험: `python -m etl_tester run --table TB_ORDER`
+5. 상시 실행: `nohup python -m etl_tester schedule &` (또는 cron/서비스 등록)
+6. 대시보드: `streamlit run dashboard/app.py -- --config config/config.yaml` (기본 포트 8501)
+
+> Oracle 11g 이하라서 thin 모드로 접속되지 않으면 `oracle_client_lib`에 Instant Client 경로를 지정합니다.
+> 접속은 SQLAlchemy URL 방식이라 PostgreSQL, MySQL, ODBC(Tibero 등)도 드라이버만 설치하면 쓸 수 있습니다.
+
+## 검증 방식
+
+### 모드
+| mode | 대상 | 잡아내는 것 | 용도 |
+|---|---|---|---|
+| `incremental` | 적재 조건에 걸린 행 (이번 주기 적재분) | 누락, 값 변경, 신규에만 존재, 키 중복, 적재 누락 | 10분~1시간 주기 테이블의 기본 검증 |
+| `full` | 테이블 전체 (또는 `filter` 범위) | 위 항목 + **물리 삭제 불일치** | 일 1회 전체 점검, 마스터성 테이블 |
+| `count` | 건수 | 건수 차이 | 대용량, 키 없는 로그 테이블 |
+
+### incremental 비교 알고리즘
+1. 기존 DB와 신규 DB에서 각각 `load_condition`(예: `IF_DATE`가 윈도우 안)에 해당하는 행을 조회합니다.
+2. 한쪽 윈도우에만 나타난 키는 상대 DB에서 **적재 조건 없이 키로 다시 조회**합니다.
+   그래서 덮어쓰기(upsert)로 적재 시각이 조금 어긋나도 값 비교는 정확합니다.
+3. 키 기준으로 판정합니다.
+
+| 판정 | 의미 | 결과 |
+|---|---|---|
+| `MISSING_IN_NEW` | 기존에는 있는데 신규에 없음 | ❌ FAIL |
+| `EXTRA_IN_NEW` | 신규에만 있음 (delete & insert 때 삭제 누락 등) | ❌ FAIL |
+| `VALUE_DIFF` | 양쪽에 있지만 값이 다름 (컬럼 단위로 기존 값/신규 값 기록) | ❌ FAIL |
+| `DUP_KEY` | 한쪽에 같은 키가 2건 이상 | ❌ FAIL |
+| `SCHEMA_DIFF` | 한쪽에만 있는 컬럼 | ❌ FAIL |
+| `LOAD_ONLY_LEGACY` / `LOAD_ONLY_NEW` | 값은 같지만 이번 주기에 한쪽만 적재(갱신)함 | ⚠️ WARN |
+
+- 적재 방식(덮어쓰기, 신규 삽입, delete & insert)과 상관없이 **결과 상태**를 비교하므로 세 경우 모두 같은 로직으로 처리됩니다.
+- `IF_FLAG`, `IF_DATE`, `INTERFACE_DATE`처럼 ETL마다 당연히 다른 컬럼은 `exclude_columns`로 비교에서 뺍니다.
+- 값 정규화: 앞뒤 공백/CHAR 패딩, `''`=NULL, 소수점 자릿수, 날짜 정밀도, 대소문자를 설정할 수 있습니다.
+
+### 적재 판별 조건 커스터마이징
+`load_condition`에는 WHERE 절 조각을 그대로 쓰며, 바인드 변수 `:win_start`, `:win_end`, `:run_time`을 쓸 수 있습니다.
+- 템플릿 이름 (`if_date`, `if_flag` …) 또는 직접 쓴 SQL
+- 두 DB의 표시 방식이 다르면 `load_condition: {legacy: "...", new: "..."}`
+- `filter`: 양쪽 공통 범위 제한 (예: 최근 7일 파티션만 full 비교)
+
+### 윈도우와 스케줄
+- 윈도우는 `anchor` 시각을 기준으로 `interval_minutes` 단위로 나뉩니다. 예: 10분 주기면 10:00~10:10, 10:10~10:20 …
+- 윈도우가 끝나고 `lag_minutes`가 지나면 검증합니다. 두 ETL이 모두 끝날 때까지 기다리는 여유 시간입니다.
+- `schedule`은 놓친 윈도우를 테이블당 최대 3개까지 따라잡습니다. 결과는 `trigger=schedule`로 기록됩니다.
+
+## 주의사항 (검증 결과 해석)
+- **지난 윈도우 재검증의 한계:** 덮어쓰기 방식은 `IF_DATE`가 최신 시각으로 바뀝니다.
+  그래서 몇 시간 뒤 `backfill`로 과거 윈도우를 다시 보면, 그 사이 한쪽만 다시 적재된 행이 `LOAD_ONLY_*` 경고로 보일 수 있습니다.
+  실시간(schedule) 검증 결과가 기준입니다.
+- **경계 시각:** 기존은 10:09:59에, 신규는 10:10:01에 적재하면 서로 다른 윈도우에 들어갑니다.
+  값 비교는 2단계 재조회 덕분에 정상이지만 `LOAD_ONLY_*` 경고가 날 수 있습니다. 이런 경고가 반복되는 테이블은 `lag_minutes`와 `anchor`를 조정합니다.
+- **물리 삭제:** 삭제된 행은 적재 조건에 걸리지 않으므로 incremental 모드로는 보이지 않습니다. `full_interval_minutes`로 주기적인 full 검증을 함께 켭니다.
+- **대용량 full 비교:** 양쪽 데이터를 메모리에 올립니다. 수천만 건 테이블은 `filter`로 범위를 나누거나 `compare_columns`로 컬럼을 줄입니다.
+
+## 구성
+```
+etl_tester/      config.py (설정) · db.py (DB 조회) · compare.py (비교/판정) · runner.py (실행·스케줄) · store.py (결과 저장)
+dashboard/app.py Streamlit 대시보드 (현황 · 상태맵 · 추이 · 실행 이력/상세 diff · CSV 다운로드 · 수동 실행)
+config/          config.example.yaml (Oracle 예시)
+demo/            샘플 DB 생성기와 데모 설정
+```

@@ -1,0 +1,105 @@
+# =====================================================================
+# ETL 검증 설정 예시 (Oracle 기준)
+#   cp config/config.example.yaml config/config.yaml 후 수정
+#   비밀번호는 환경변수로: export LEGACY_DB_PW=... NEW_DB_PW=...
+# =====================================================================
+connections:
+  legacy:   # 기존 ETL 적재 DB
+    url: "oracle+oracledb://ETL_USER:${LEGACY_DB_PW}@10.0.0.11:1521/?service_name=ORCL"
+    schema: DW            # 테이블 소유 스키마 (생략 시 접속 계정 기본 스키마)
+  new:      # 신규 ETL 적재 DB
+    url: "oracle+oracledb://ETL_USER:${NEW_DB_PW}@10.0.0.22:1521/?service_name=ORCL"
+    schema: DW
+  # Tibero 예: "mssql+pyodbc:///?odbc_connect=..." 대신 ODBC DSN + 호환 dialect 사용
+  # PostgreSQL 예: "postgresql+psycopg://user:${PW}@host:5432/db"
+
+# Oracle 11g 이하라 thin 모드 접속이 안 되면 Instant Client 경로 지정 (thick 모드)
+# oracle_client_lib: "/opt/oracle/instantclient_19_20"
+
+result_db: ../results/etl_results.db     # 검증 결과 저장 (설정 파일 기준 상대경로)
+
+defaults:
+  lag_minutes: 5          # 윈도우 종료 후 N분 기다렸다 검증 (두 ETL 모두 끝날 여유)
+  anchor: "00:00"         # 윈도우 기준 시각
+  max_diff_rows: 1000     # 실행 1회당 저장할 상세 차이 최대 행수 (건수 집계는 전체)
+  # 적재 시점 표시 컬럼은 두 ETL 에서 당연히 다르므로 비교에서 제외
+  exclude_columns: [IF_FLAG, IF_DATE, INTERFACE_DATE, REG_DT, UPD_DT]
+  normalize:
+    strip_strings: true         # CHAR 패딩/앞뒤 공백 무시
+    empty_string_as_null: true  # '' = NULL
+    float_precision: 6          # 숫자 비교 소수 자릿수 (null = 정확히 비교)
+    datetime_precision: seconds # micro | seconds | minutes | days
+    case_insensitive: false
+
+# ---------------------------------------------------------------------
+# 적재 판별 조건 템플릿 (WHERE 절 조각)
+#   사용 가능한 바인드 변수: :win_start, :win_end (검증 윈도우), :run_time (실행 시각)
+#   'HH24:MI:SS' 같은 문자열 속 콜론은 자동 처리되므로 그대로 써도 됨
+# ---------------------------------------------------------------------
+load_conditions:
+  if_date:        "IF_DATE >= :win_start AND IF_DATE < :win_end"
+  interface_date: "INTERFACE_DATE >= :win_start AND INTERFACE_DATE < :win_end"
+  if_flag:        "IF_FLAG = 'Y'"
+  if_flag_date:   "IF_FLAG = 'Y' AND IF_DATE >= :win_start AND IF_DATE < :win_end"
+  # 문자열로 적재일자를 찍는 경우
+  if_ymd:         "IF_YMD = TO_CHAR(:win_start, 'YYYYMMDD')"
+
+# ---------------------------------------------------------------------
+# 테이블별 검증 규칙
+#   mode
+#     incremental : 적재 조건에 걸린 행(=이번 주기에 적재된 행) 기준 비교 [기본]
+#                   한쪽에서만 적재된 키는 상대 DB 를 키로 다시 조회해서 비교
+#     full        : 테이블 전체(또는 filter 범위) 비교 → 물리 삭제/누락까지 검출
+#     count       : 건수만 비교 (대용량·키 없는 로그성 테이블)
+#   keys          : 비교 키 (PK). 비우면 행 전체를 다중집합으로 비교
+#   load_condition: 템플릿 이름 또는 직접 SQL. 양쪽이 다르면 {legacy: ..., new: ...}
+#   filter        : 양쪽 공통 추가 조건 (모든 모드에 적용)
+#   full_interval_minutes : incremental 테이블을 주기적으로 full 비교도 수행
+# ---------------------------------------------------------------------
+tables:
+  - name: TB_ORDER
+    description: 주문 (10분, upsert)
+    keys: [ORDER_ID]
+    interval_minutes: 10
+    load_condition: if_date
+    full_interval_minutes: 1440        # 하루 한 번 전체 비교
+
+  - name: TB_ORDER_ITEM
+    description: 주문상세 (1시간, delete & insert)
+    keys: [ORDER_ID, LINE_NO]
+    interval_minutes: 60
+    load_condition: interface_date
+
+  - name: TB_CUSTOMER
+    description: 고객 (일배치 02:00)
+    keys: [CUST_ID]
+    interval_minutes: 1440
+    anchor: "02:00"
+    lag_minutes: 60
+    load_condition: if_flag_date
+    normalize:
+      case_insensitive: true
+
+  - name: TB_SALES_DAILY
+    description: 일매출 (최근 7일만 전체 비교)
+    keys: [SALE_YMD, SHOP_CD]
+    mode: full
+    interval_minutes: 1440
+    filter: "SALE_YMD >= TO_CHAR(:run_time - 7, 'YYYYMMDD')"
+    compare_columns: [SALE_AMT, SALE_CNT]   # 지정 시 이 컬럼만 비교
+
+  - name: TB_EVENT_LOG
+    description: 이벤트 로그 (키 없음 → 건수 비교)
+    keys: []
+    mode: count
+    interval_minutes: 60
+    load_condition: "LOG_DT >= :win_start AND LOG_DT < :win_end"
+
+  - name: TB_LEGACY_ONLY_SAMPLE
+    description: 양쪽 적재 표시 방식이 다른 경우
+    keys: [ID]
+    interval_minutes: 30
+    load_condition:
+      legacy: "IF_FLAG = 'Y' AND IF_DATE >= :win_start AND IF_DATE < :win_end"
+      new:    "INTERFACE_DATE >= :win_start AND INTERFACE_DATE < :win_end"
+    enabled: false

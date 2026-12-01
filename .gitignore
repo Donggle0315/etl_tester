@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+results/
+demo/results/
+demo/*.db
+config/config.yaml
