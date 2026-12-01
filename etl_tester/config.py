@@ -80,7 +80,9 @@ class TableRule:
     mode: str = "incremental"
     interval_minutes: int = 60
     anchor: str = "00:00"             # 윈도우 기준 시각 (일배치 02:00 기준 등)
-    lag_minutes: int = 5              # 윈도우 종료 후 대기시간 (두 ETL 모두 끝날 때까지)
+    lag_minutes: int = 5              # 윈도우 종료 후 추가 대기시간
+    load_minutes: int | None = None   # 적재 완료 시간: 윈도우 = [주기 시작, 주기 시작 + load_minutes)
+                                      # 다음 적재 시작 전(조용한 구간)에 검증하기 위함. None = 주기 전체
     legacy_condition: str | None = None
     new_condition: str | None = None
     filter: str | None = None         # 양쪽 공통 추가 조건 (모든 모드)
@@ -137,14 +139,28 @@ class AppConfig:
         if mode == "incremental" and not (legacy_cond and new_cond):
             raise ValueError(f"{t['name']}: incremental 모드는 load_condition 이 필요함")
 
+        interval = int(t.get("interval_minutes", defaults.get("interval_minutes", 60)))
+        load = t.get("load_minutes", defaults.get("load_minutes"))
+        load = int(load) if load not in (None, "") else None
+        # load_minutes 를 쓰면 "적재 완료 후 즉시" 가 기본 (defaults.lag_minutes 는 적용하지 않음)
+        lag = int(t.get("lag_minutes", 0 if load else defaults.get("lag_minutes", 5)))
+        if load is not None:
+            if load <= 0 or load > interval:
+                raise ValueError(f"{t['name']}: load_minutes({load}) 는 1 ~ interval_minutes({interval}) 사이여야 함")
+            if load < interval and load + lag >= interval:
+                raise ValueError(
+                    f"{t['name']}: load_minutes({load}) + lag_minutes({lag}) 가 주기({interval}분) 이상이면 "
+                    f"다음 적재가 시작된 뒤에 검증하게 됨 → lag_minutes 를 {interval - load - 1} 이하로 설정")
+
         compare_cols = t.get("compare_columns")
         return TableRule(
             name=str(t["name"]).strip().upper(),
             keys=_upper_list(t.get("keys")),
             mode=mode,
-            interval_minutes=int(t.get("interval_minutes", defaults.get("interval_minutes", 60))),
+            interval_minutes=interval,
             anchor=str(t.get("anchor", defaults.get("anchor", "00:00"))),
-            lag_minutes=int(t.get("lag_minutes", defaults.get("lag_minutes", 5))),
+            lag_minutes=lag,
+            load_minutes=load,
             legacy_condition=legacy_cond,
             new_condition=new_cond,
             filter=t.get("filter"),

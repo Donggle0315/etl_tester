@@ -47,6 +47,7 @@ def _adhoc_args(sp) -> None:
     g.add_argument("--condition", help="적재 판별 조건: 템플릿 이름(if_date 등) 또는 WHERE 절 SQL")
     g.add_argument("--filter", help="양쪽 공통 추가 조건 (WHERE 절 SQL)")
     g.add_argument("--interval", type=int, help="적재주기(분)")
+    g.add_argument("--load-minutes", type=int, dest="load_minutes", help="적재 완료 시간(분). 예: 10분 주기에 7")
 
 
 def _resolve_rules(cfg, runner, a) -> list:
@@ -59,10 +60,11 @@ def _resolve_rules(cfg, runner, a) -> list:
     for name in a.table:
         rule = cfg.find(name)
         overrides = {k: v for k, v in (("keys", a.keys), ("load_condition", a.condition), ("filter", a.filter),
-                                        ("interval_minutes", a.interval)) if v is not None}
+                                        ("interval_minutes", a.interval),
+                                        ("load_minutes", a.load_minutes)) if v is not None}
         if rule is not None:
             if overrides:
-                print(f"[안내] {rule.name} 은(는) 설정에 있으므로 --keys/--condition/--filter/--interval 은 무시합니다.")
+                print(f"[안내] {rule.name} 은(는) 설정에 있으므로 --keys/--condition/--filter/--interval/--load-minutes 는 무시합니다.")
             rules.append(rule)
             continue
 
@@ -118,7 +120,7 @@ def main(argv=None) -> int:
     d.add_argument("-o", "--out", help="결과를 저장할 YAML 파일 (config 의 table_files 에 등록해서 사용)")
 
     s = sub.add_parser("schedule", help="적재주기마다 자동 검증 (상시 실행)")
-    s.add_argument("--poll", type=int, default=30, help="스케줄 확인 주기(초)")
+    s.add_argument("--poll", type=int, default=10, help="스케줄 확인 주기(초)")
 
     a = p.parse_args(argv)
     cfg = load_config(a.config)
@@ -126,7 +128,8 @@ def main(argv=None) -> int:
 
     if a.cmd == "list":
         for t in cfg.tables:
-            print(f"{'  ' if t.enabled else '# '}{t.name:<30} mode={t.mode:<11} 주기={t.interval_minutes}분 "
+            load = f"(적재 {t.load_minutes}분)" if t.load_minutes else ""
+            print(f"{'  ' if t.enabled else '# '}{t.name:<30} mode={t.mode:<11} 주기={t.interval_minutes}분{load} "
                   f"키={','.join(t.keys) or '(없음)'}  {t.description}")
         return 0
 
@@ -181,14 +184,19 @@ def main(argv=None) -> int:
                 mode = a.mode
             else:  # backfill
                 step = timedelta(minutes=rule.interval_minutes)
-                windows, ws = [], window_for(rule, a.start + step + timedelta(minutes=rule.lag_minutes))[0]
-                while ws + step <= a.end:
-                    windows.append((ws, ws + step))
+                load = timedelta(minutes=rule.load_minutes or rule.interval_minutes)
+                # a.start 를 포함하는 주기부터 시작
+                ws = window_for(rule, a.start + load + timedelta(minutes=rule.lag_minutes))[0]
+                windows = []
+                while ws + load <= a.end:
+                    windows.append((ws, ws + load))
                     ws += step
                 mode = None
             for ws, we in windows:
                 run_id, status = runner.run(rule, ws, we, mode=mode, trigger="manual")
                 print(f"{rule.name:<30} {ws:%m-%d %H:%M}~{we:%m-%d %H:%M}  {status:<5} run_id={run_id}")
+                if a.cmd == "backfill" and rule.load_minutes and rule.load_minutes < rule.interval_minutes and windows.index((ws, we)) == 0:
+                    print("       [주의] 지난 구간 재검증은 이후 적재로 덮어쓴 현재 값과 비교하므로 실시간 검증과 결과가 다를 수 있음")
                 failed += status in ("FAIL", "ERROR")
         return 1 if failed else 0
     finally:

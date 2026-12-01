@@ -17,21 +17,39 @@ log = logging.getLogger("etl_tester")
 # --------------------------------------------------------------------------- #
 # 윈도우 계산
 # --------------------------------------------------------------------------- #
-def window_for(rule: TableRule, now: datetime, interval_minutes: int | None = None) -> tuple[datetime, datetime]:
-    """now 기준으로 검증 가능한(=lag 가 지난) 가장 최근 적재 윈도우 [start, end)."""
+def _spans(rule: TableRule, interval_minutes: int | None) -> tuple[timedelta, timedelta]:
+    """(주기, 윈도우 길이). load_minutes 가 있으면 윈도우 = 주기 시작부터 적재 완료 시간까지."""
     interval = timedelta(minutes=interval_minutes or rule.interval_minutes)
+    load = timedelta(minutes=rule.load_minutes) if rule.load_minutes else interval
+    return interval, min(load, interval)
+
+
+def window_for(rule: TableRule, now: datetime, interval_minutes: int | None = None) -> tuple[datetime, datetime]:
+    """now 기준으로 검증 가능한 가장 최근 적재 윈도우 [start, end).
+
+    검증 가능 시점 = start + 윈도우 길이(load_minutes 또는 주기) + lag_minutes
+    예) 10분 주기, load_minutes=7, lag=0 → 10:00~10:07 윈도우를 10:07 에 검증 (10:10 다음 적재 전)
+    """
+    interval, load = _spans(rule, interval_minutes)
     hh, mm = (int(x) for x in rule.anchor.split(":"))
     anchor = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    t = now - timedelta(minutes=rule.lag_minutes)
+    t = now - timedelta(minutes=rule.lag_minutes) - load
     steps = (t - anchor) // interval          # 음수도 floor 처리됨
-    end = anchor + steps * interval
-    return end - interval, end
+    start = anchor + steps * interval
+    return start, start + load
+
+
+def next_load_start(rule: TableRule, win_start: datetime) -> datetime | None:
+    """해당 윈도우 다음 적재가 시작되는 시각 (load_minutes 설정 시에만 의미 있음)."""
+    if not rule.load_minutes or rule.load_minutes >= rule.interval_minutes:
+        return None
+    return win_start + timedelta(minutes=rule.interval_minutes)
 
 
 def due_windows(rule: TableRule, now: datetime, last_end: datetime | None,
                 interval_minutes: int | None = None, max_catchup: int = 3) -> list[tuple[datetime, datetime]]:
     """아직 검증하지 않은 윈도우 목록 (최대 max_catchup 개, 오래된 순)."""
-    interval = timedelta(minutes=interval_minutes or rule.interval_minutes)
+    interval, _ = _spans(rule, interval_minutes)
     start, end = window_for(rule, now, interval_minutes)
     wins = []
     while (last_end is None or end > last_end) and len(wins) < max_catchup:
@@ -115,10 +133,16 @@ class Runner:
         started = datetime.now()
         try:
             res = self._verify(rule, mode, win_start, win_end)
+            finished = datetime.now()
             status = res.status
             msg = res.message + (" | 상세 diff 일부만 저장됨" if res.diff_truncated else "")
+            deadline = next_load_start(rule, win_start)
+            if deadline and finished > deadline:
+                when = "검증 시작" if started > deadline else "검증 완료"
+                msg += (f" | {when} 시각이 다음 적재 시작({deadline:%H:%M}) 이후 → 덮어쓰기/진행 중 적재 영향 가능"
+                        + (", 차이 재확인 필요" if status != "PASS" else ""))
             run_id = self.store.save(table=rule.name, mode=mode, trigger=trigger, win_start=win_start,
-                                     win_end=win_end, started_at=started, finished_at=datetime.now(),
+                                     win_end=win_end, started_at=started, finished_at=finished,
                                      status=status, result=res, message=msg.strip(" |"))
             log.info("[%s] %s %s~%s → %s (legacy=%d new=%d %s)", rule.name, mode, win_start, win_end,
                      status, res.legacy_rows, res.new_rows,
@@ -149,7 +173,7 @@ class Runner:
                     done += 1
         return done
 
-    def serve(self, poll_seconds: int = 30) -> None:
+    def serve(self, poll_seconds: int = 10) -> None:
         log.info("스케줄러 시작: 테이블 %d개, poll=%ss", len(self.cfg.tables), poll_seconds)
         while True:
             try:

@@ -23,6 +23,7 @@ tables:
     keys: [ORDER_ID]
     mode: incremental
     interval_minutes: 10
+    load_minutes: 7
     load_condition: if_date
     full_interval_minutes: 360
 
