@@ -33,6 +33,11 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
    - 접속된 세션에서 확인: `SELECT SYS_CONTEXT('USERENV','SERVICE_NAME') FROM DUAL;`
 3. 접속 확인: `python -m etl_tester check-conn`
 4. 테이블 1개 시험: `python -m etl_tester run --table TB_ORDER`
+   - **설정에 없는 테이블도 바로 실행됩니다.** DB 카탈로그에서 PK를 키로 잡고, `IF_DATE` → `INTERFACE_DATE` → `IF_FLAG` 순서로 적재 판별 컬럼을 고릅니다. 사용한 설정은 화면에 출력됩니다.
+   - 직접 지정할 수도 있습니다: `run --table TB_X --keys ORDER_ID,LINE_NO --condition "UPD_DT >= :win_start AND UPD_DT < :win_end"`
+   - 적재 판별 컬럼이 없는 테이블은 `--mode full` 또는 `--mode count`로 실행합니다.
+   - 테이블 설정 일괄 생성: `python -m etl_tester discover 'TB_%' -o config/tables/auto.yaml`
+     → 주석으로 표시된 경고(PK 없음, 컬럼 차이, 주기 기본값)를 검토하고, `table_files`에 등록하면 상시 검증 대상이 됩니다.
 5. 상시 실행: `nohup python -m etl_tester schedule &` (또는 cron/서비스 등록)
 6. 대시보드: `streamlit run dashboard/app.py -- --config config/config.yaml` (기본 포트 8501)
 

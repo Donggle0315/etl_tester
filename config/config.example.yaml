@@ -55,6 +55,11 @@ load_conditions:
   # 문자열로 적재일자를 찍는 경우
   if_ymd:         "IF_YMD = TO_CHAR(:win_start, 'YYYYMMDD')"
 
+# 테이블이 많으면 별도 파일로 나눠 관리 (설정 파일 기준 상대경로, * 패턴 가능)
+#   python -m etl_tester discover 'TB_%' -o config/tables/auto.yaml  로 자동 생성 후 검토
+table_files:
+  - "tables/*.yaml"
+
 # ---------------------------------------------------------------------
 # 테이블별 검증 규칙
 #   mode

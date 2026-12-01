@@ -101,19 +101,68 @@ class AppConfig:
     tables: list[TableRule]
     oracle_client_lib: str | None = None
     base_dir: Path = Path(".")
+    path: Path | None = None
+    defaults: dict = field(default_factory=dict)
+    templates: dict[str, str] = field(default_factory=dict)
+
+    def find(self, name: str) -> TableRule | None:
+        for t in self.tables:
+            if t.name.upper() == name.strip().upper():
+                return t
+        return None
 
     def table(self, name: str) -> TableRule:
-        for t in self.tables:
-            if t.name.upper() == name.upper():
-                return t
-        raise KeyError(f"설정에 없는 테이블: {name}")
+        t = self.find(name)
+        if t is None:
+            raise KeyError(f"설정에 없는 테이블: {name}")
+        return t
+
+    def build_rule(self, t: dict) -> TableRule:
+        """tables 항목(dict) → TableRule. 설정 파일 로딩과 임시 실행(설정에 없는 테이블)에 공통 사용."""
+        defaults, templates = self.defaults, self.templates
+        cond = t.get("load_condition")
+        if isinstance(cond, dict):
+            legacy_cond = _resolve_condition(cond.get("legacy"), templates)
+            new_cond = _resolve_condition(cond.get("new"), templates)
+        else:
+            legacy_cond = new_cond = _resolve_condition(cond, templates)
+
+        norm = Normalize(**(defaults.get("normalize") or {}))
+        if t.get("normalize"):
+            norm = replace(norm, **t["normalize"])
+
+        mode = t.get("mode", defaults.get("mode", "incremental"))
+        if mode not in VALID_MODES:
+            raise ValueError(f"{t['name']}: mode 는 {VALID_MODES} 중 하나여야 함 (입력: {mode})")
+        if mode == "incremental" and not (legacy_cond and new_cond):
+            raise ValueError(f"{t['name']}: incremental 모드는 load_condition 이 필요함")
+
+        compare_cols = t.get("compare_columns")
+        return TableRule(
+            name=str(t["name"]).strip().upper(),
+            keys=_upper_list(t.get("keys")),
+            mode=mode,
+            interval_minutes=int(t.get("interval_minutes", defaults.get("interval_minutes", 60))),
+            anchor=str(t.get("anchor", defaults.get("anchor", "00:00"))),
+            lag_minutes=int(t.get("lag_minutes", defaults.get("lag_minutes", 5))),
+            legacy_condition=legacy_cond,
+            new_condition=new_cond,
+            filter=t.get("filter"),
+            compare_columns=_upper_list(compare_cols) if compare_cols else None,
+            exclude_columns=_upper_list(defaults.get("exclude_columns")) + _upper_list(t.get("exclude_columns")),
+            full_interval_minutes=t.get("full_interval_minutes"),
+            max_diff_rows=int(t.get("max_diff_rows", defaults.get("max_diff_rows", 1000))),
+            normalize=norm,
+            enabled=bool(t.get("enabled", True)),
+            description=t.get("description", ""),
+        )
 
 
 def _upper_list(v) -> tuple[str, ...]:
     if v is None:
         return ()
     if isinstance(v, str):
-        v = [v]
+        v = [x for x in v.split(",") if x.strip()]
     return tuple(str(x).strip().upper() for x in v)
 
 
@@ -138,57 +187,31 @@ def load_config(path: str | Path) -> AppConfig:
     if not result_db.is_absolute():
         result_db = (base_dir / result_db).resolve()
 
-    defaults = data.get("defaults", {}) or {}
-    templates = {k: str(v).strip() for k, v in (data.get("load_conditions") or {}).items()}
-    default_norm = Normalize(**(defaults.get("normalize") or {}))
-    default_excl = _upper_list(defaults.get("exclude_columns"))
-
-    tables: list[TableRule] = []
-    for t in data.get("tables", []):
-        cond = t.get("load_condition")
-        if isinstance(cond, dict):
-            legacy_cond = _resolve_condition(cond.get("legacy"), templates)
-            new_cond = _resolve_condition(cond.get("new"), templates)
-        else:
-            legacy_cond = new_cond = _resolve_condition(cond, templates)
-
-        norm = default_norm
-        if t.get("normalize"):
-            norm = replace(default_norm, **t["normalize"])
-
-        mode = t.get("mode", defaults.get("mode", "incremental"))
-        if mode not in VALID_MODES:
-            raise ValueError(f"{t['name']}: mode 는 {VALID_MODES} 중 하나여야 함 (입력: {mode})")
-        if mode == "incremental" and not (legacy_cond and new_cond):
-            raise ValueError(f"{t['name']}: incremental 모드는 load_condition 이 필요함")
-
-        compare_cols = t.get("compare_columns")
-        tables.append(
-            TableRule(
-                name=str(t["name"]).upper(),
-                keys=_upper_list(t.get("keys")),
-                mode=mode,
-                interval_minutes=int(t.get("interval_minutes", defaults.get("interval_minutes", 60))),
-                anchor=str(t.get("anchor", defaults.get("anchor", "00:00"))),
-                lag_minutes=int(t.get("lag_minutes", defaults.get("lag_minutes", 5))),
-                legacy_condition=legacy_cond,
-                new_condition=new_cond,
-                filter=t.get("filter"),
-                compare_columns=_upper_list(compare_cols) if compare_cols else None,
-                exclude_columns=default_excl + _upper_list(t.get("exclude_columns")),
-                full_interval_minutes=t.get("full_interval_minutes"),
-                max_diff_rows=int(t.get("max_diff_rows", defaults.get("max_diff_rows", 1000))),
-                normalize=norm,
-                enabled=bool(t.get("enabled", True)),
-                description=t.get("description", ""),
-            )
-        )
-
-    return AppConfig(
+    cfg = AppConfig(
         legacy=legacy,
         new=new,
         result_db=result_db,
-        tables=tables,
+        tables=[],
         oracle_client_lib=data.get("oracle_client_lib"),
         base_dir=base_dir,
+        path=path,
+        defaults=data.get("defaults", {}) or {},
+        templates={k: str(v).strip() for k, v in (data.get("load_conditions") or {}).items()},
     )
+    entries = list(data.get("tables") or [])
+    for pattern in data.get("table_files") or []:
+        files = sorted(base_dir.glob(pattern))
+        if not files and not any(ch in pattern for ch in "*?["):
+            raise FileNotFoundError(f"table_files 의 파일이 없음: {base_dir / pattern}")
+        for f in files:
+            extra = _expand_env(yaml.safe_load(f.read_text(encoding="utf-8"))) or []
+            entries += extra.get("tables") or [] if isinstance(extra, dict) else extra
+
+    seen = set()
+    for t in entries:
+        rule = cfg.build_rule(t)
+        if rule.name in seen:
+            raise ValueError(f"tables 에 {rule.name} 이(가) 중복 정의됨")
+        seen.add(rule.name)
+        cfg.tables.append(rule)
+    return cfg
