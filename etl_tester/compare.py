@@ -74,6 +74,48 @@ def display(v) -> str | None:
     return str(v)
 
 
+def _num(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, Decimal)):
+        return Decimal(v)
+    if isinstance(v, float):
+        return Decimal(repr(v))
+    return None
+
+
+def diff_note(a, b) -> str:
+    """원본 값 기준으로 차이 원인을 사람이 읽을 수 있게 설명."""
+    if a is None or b is None:
+        if a == "" or b == "":
+            return "빈문자열('') ↔ NULL"
+        return "NULL ↔ 값" if a is None else "값 ↔ NULL"
+    na, nb = _num(a), _num(b)
+    if na is not None and nb is not None:
+        d = nb - na
+        if na.to_integral_value() == nb.to_integral_value() or abs(d) < 1:
+            return f"소수점 차이 ({d:+})"
+        return f"숫자 차이 ({d:+})"
+    if isinstance(a, str) and isinstance(b, str):
+        if a.strip() == b.strip():
+            lead = a[:len(a) - len(a.lstrip())] != b[:len(b) - len(b.lstrip())]
+            trail = a[len(a.rstrip()):] != b[len(b.rstrip()):]
+            return "앞뒤 공백 차이" if lead and trail else "앞 공백 차이" if lead else "뒤 공백 차이"
+        if "".join(a.split()) == "".join(b.split()):
+            return "내부 공백/개행 차이"
+        if a.casefold() == b.casefold():
+            return "대소문자 차이"
+        if len(a) != len(b):
+            return f"문자열 차이 (길이 {len(a)} ↔ {len(b)})"
+        return "문자열 차이"
+    if isinstance(a, datetime) and isinstance(b, datetime):
+        delta = b - a
+        return f"시간 차이 ({'+' if delta.total_seconds() >= 0 else ''}{delta})"
+    if type(a) is not type(b):
+        return f"타입 차이 ({type(a).__name__} ↔ {type(b).__name__})"
+    return ""
+
+
 # --------------------------------------------------------------------------- #
 @dataclass
 class Diff:
@@ -82,6 +124,7 @@ class Diff:
     column: str | None = None
     legacy_value: str | None = None
     new_value: str | None = None
+    note: str | None = None
 
 
 @dataclass
@@ -197,7 +240,8 @@ def compare_keyed(keys, cols, legacy: RowSet, new: RowSet, result: CompareResult
                 if not differs:
                     result.counts["VALUE_DIFF"] += 1  # 행 단위 카운트
                     differs = True
-                result.add(Diff("VALUE_DIFF", _key_dict(keys, nk), c, display(va), display(vb)), count=False)
+                result.add(Diff("VALUE_DIFF", _key_dict(keys, nk), c, display(a[x]), display(b[y]),
+                                diff_note(a[x], b[y])), count=False)
         if differs:
             continue
         if touched_legacy is not None and nk not in touched_new:

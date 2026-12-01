@@ -2,7 +2,7 @@
 
 실제 회사 DB 없이 검증 로직과 대시보드를 확인하기 위한 샘플이다.
 의도적으로 심어둔 차이:
-  TB_ORDER       누락 / 값 변경 / 신규에만 존재 / 신규 ETL 미적재(값 동일) / 공백·소수점 차이(정상 판정되어야 함)
+  TB_ORDER       누락 / 값 변경 / 신규에만 존재 / 신규 ETL 미적재(값 동일) / 공백·소수점 차이(불일치로 검출되어야 함)
   TB_CUSTOMER    IF_FLAG='Y' 방식, 등급 값 차이 1건
   TB_ORDER_ITEM  delete & insert 방식, 신규 ETL 이 삭제하지 않은 라인 1건
   TB_EVENT_LOG   키 없는 테이블, 건수 비교
@@ -66,9 +66,10 @@ def main() -> None:
                 nrow[2] = round(nrow[2] * 1.1, 0)
             if w == 33 and order_id % 5 == 0:           # 상태 코드 매핑 오류
                 nrow[3] = "PAYED"
-            if order_id % 4 == 0:                       # CHAR 패딩/소수점 노이즈 → 정상이어야 함
+            if w == 20 and order_id % 6 == 0:           # 뒤 공백 (CHAR 패딩) → 불일치
                 nrow[3] = nrow[3] + "   "
-                nrow[2] = nrow[2] + 0.0000001
+            if w == 21 and order_id % 6 == 0:           # 소수점 끝자리 → 불일치
+                nrow[2] = round(nrow[2] + 0.001, 3)
             both("INSERT INTO TB_ORDER VALUES (?,?,?,?,?,?)", row + [l_if], nrow + [n_if])
         if w == 31:                                     # 신규에만 존재
             N.execute("INSERT INTO TB_ORDER VALUES (?,?,?,?,?,?)",

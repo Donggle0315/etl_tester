@@ -31,11 +31,13 @@ def _expand_env(value):
 class Normalize:
     """두 DB 값 비교 전 적용하는 정규화 규칙."""
 
-    strip_strings: bool = True          # CHAR 패딩/앞뒤 공백 무시
-    empty_string_as_null: bool = True   # '' 과 NULL 동일 취급 (Oracle 특성)
-    float_precision: int | None = 6     # 숫자 비교 소수 자릿수 (None = 그대로)
-    datetime_precision: str = "seconds"  # micro | seconds | minutes | days
-    case_insensitive: bool = False      # 문자열 대소문자 무시
+    # 기본값 = 엄격 비교 (공백·소수점·시간 정밀도 차이 모두 불일치로 판정)
+    # 특정 테이블에서 의도적으로 완화해야 할 때만 table.normalize 로 켠다.
+    strip_strings: bool = False         # True: CHAR 패딩/앞뒤 공백 무시
+    empty_string_as_null: bool = False  # True: '' 과 NULL 동일 취급
+    float_precision: int | None = None  # 정수: 해당 소수 자릿수로 반올림 후 비교 / None: 원값 그대로
+    datetime_precision: str = "micro"   # micro | seconds | minutes | days
+    case_insensitive: bool = False      # True: 문자열 대소문자 무시
 
 
 @dataclass(frozen=True)

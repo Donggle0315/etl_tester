@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS diffs (
     key_json      TEXT,
     column_name   TEXT,
     legacy_value  TEXT,
-    new_value     TEXT
+    new_value     TEXT,
+    note          TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_diffs_run ON diffs(run_id);
 """
@@ -71,6 +72,9 @@ class ResultStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             c.executescript(SCHEMA)
+            cols = {r[1] for r in c.execute("PRAGMA table_info(diffs)")}
+            if "note" not in cols:  # 이전 버전 결과 DB 호환
+                c.execute("ALTER TABLE diffs ADD COLUMN note TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=30)
@@ -101,8 +105,9 @@ class ResultStore:
                 from .compare import key_json
 
                 c.executemany(
-                    "INSERT INTO diffs VALUES (?,?,?,?,?,?,?)",
-                    [(run_id, table, d.diff_type, key_json(d.key), d.column, d.legacy_value, d.new_value)
+                    "INSERT INTO diffs (run_id, table_name, diff_type, key_json, column_name, legacy_value, new_value, note)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    [(run_id, table, d.diff_type, key_json(d.key), d.column, d.legacy_value, d.new_value, d.note)
                      for d in result.diffs],
                 )
         return run_id

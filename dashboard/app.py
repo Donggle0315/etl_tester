@@ -81,6 +81,15 @@ def load_diffs(db: str, run_id: int) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM diffs WHERE run_id = ?", c, params=[run_id])
 
 
+def visible_ws(v):
+    """공백 차이가 눈에 보이도록 공백/탭/개행을 기호로 치환."""
+    if not isinstance(v, str):
+        return "(NULL)" if v is None or (isinstance(v, float) and pd.isna(v)) else v
+    if v == "":
+        return "(빈문자열)"
+    return v.replace(" ", "␣").replace("\t", "⇥").replace("\r", "␍").replace("\n", "↵")
+
+
 def badge(s: str) -> str:
     return f"{STATUS[s][1]} {s}" if s in STATUS else s
 
@@ -290,14 +299,20 @@ with tab_runs:
             else:
                 keys = d.key_json.map(lambda s: json.loads(s) if s else {})
                 kdf = pd.json_normalize(keys.tolist()).add_prefix("KEY.")
+                if "note" not in d:
+                    d["note"] = None
                 detail = pd.concat([d.diff_type.map(DIFF_LABEL).rename("유형").reset_index(drop=True), kdf,
-                                    d[["column_name", "legacy_value", "new_value"]].reset_index(drop=True)
-                                    .rename(columns={"column_name": "컬럼", "legacy_value": "기존 값",
-                                                     "new_value": "신규 값"})], axis=1)
+                                    d[["column_name", "note", "legacy_value", "new_value"]].reset_index(drop=True)
+                                    .rename(columns={"column_name": "컬럼", "note": "차이 설명",
+                                                     "legacy_value": "기존 값", "new_value": "신규 값"})], axis=1)
                 c1, c2 = st.columns([1, 2])
                 with c1:
                     st.markdown("**유형별 건수**")
                     st.dataframe(detail.유형.value_counts().rename("건수"), width="stretch")
+                    notes = d[d.diff_type == "VALUE_DIFF"].note.fillna("").str.replace(r" \(.*\)$", "", regex=True)
+                    if not notes.empty:
+                        st.markdown("**차이 원인별 건수**")
+                        st.dataframe(notes.replace("", "기타").value_counts().rename("건수"), width="stretch")
                     vd = d[d.diff_type == "VALUE_DIFF"].column_name.value_counts()
                     if not vd.empty:
                         st.markdown("**값 불일치 컬럼**")
@@ -310,7 +325,10 @@ with tab_runs:
                 with c2:
                     types = st.multiselect("유형 필터", sorted(detail.유형.unique()), placeholder="전체")
                     dv = detail[detail.유형.isin(types)] if types else detail
-                    st.dataframe(dv, hide_index=True, width="stretch", height=360)
+                    show_ws = st.toggle("공백 문자 표시 (␣ 공백, ⇥ 탭, ↵ 개행)", value=True)
+                    st.dataframe(dv.assign(**{c: dv[c].map(visible_ws) for c in ("기존 값", "신규 값")}) if show_ws else dv,
+                                 hide_index=True, width="stretch", height=360)
+                    st.caption("CSV 는 공백 표시 없이 원본 값 그대로 저장됩니다.")
                     st.download_button("⬇️ CSV 다운로드", dv.to_csv(index=False).encode("utf-8-sig"),
                                        file_name=f"diff_{run.table_name}_{run.run_id}.csv", mime="text/csv")
                 if run.diff_truncated:

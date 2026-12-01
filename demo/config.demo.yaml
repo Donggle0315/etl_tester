@@ -10,10 +10,7 @@ result_db: results/etl_results.db
 defaults:
   lag_minutes: 0
   exclude_columns: [IF_FLAG, IF_DATE, INTERFACE_DATE]
-  normalize:
-    strip_strings: true
-    empty_string_as_null: true
-    float_precision: 4
+  # normalize 미지정 = 엄격 비교 (공백·소수점 차이도 불일치)
 
 load_conditions:
   if_date: "IF_DATE >= :win_start AND IF_DATE < :win_end"

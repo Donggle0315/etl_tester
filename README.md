@@ -60,7 +60,12 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 - 적재 방식(덮어쓰기, 신규 삽입, delete & insert)과 상관없이 **결과 상태**를 비교하므로 세 경우 모두 같은 로직으로 처리됩니다.
 - `IF_FLAG`, `IF_DATE`, `INTERFACE_DATE`처럼 ETL마다 당연히 다른 컬럼은 `exclude_columns`로 비교에서 뺍니다.
-- 값 정규화: 앞뒤 공백/CHAR 패딩, `''`=NULL, 소수점 자릿수, 날짜 정밀도, 대소문자를 설정할 수 있습니다.
+- **기본은 엄격 비교입니다.** 앞뒤/내부 공백, `''`과 NULL, 소수점 끝자리, 마이크로초, 대소문자가 하나라도 다르면 `VALUE_DIFF`입니다.
+  - 값 불일치에는 원인 설명이 붙습니다: `뒤 공백 차이`, `소수점 차이 (+0.001)`, `빈문자열('') ↔ NULL`, `시간 차이`, `타입 차이` 등.
+  - 대시보드는 공백을 `␣`, 탭을 `⇥`, 개행을 `↵`로 보여 줍니다. CSV는 원본 값 그대로 내려받습니다.
+  - Oracle NUMBER는 float가 아닌 Decimal로 읽어서 소수점 끝자리 손실 없이 비교합니다.
+  - 합의된 예외가 있는 테이블만 `normalize`로 완화합니다 (`strip_strings`, `empty_string_as_null`, `float_precision`, `datetime_precision`, `case_insensitive`).
+  - 숫자는 값으로 비교합니다. NUMBER 컬럼의 `1.5`와 `1.50`은 같은 값입니다. 문자 컬럼의 `'1.5'`와 `'1.50'`은 다른 값입니다.
 
 ### 적재 판별 조건 커스터마이징
 `load_condition`에는 WHERE 절 조각을 그대로 쓰며, 바인드 변수 `:win_start`, `:win_end`, `:run_time`을 쓸 수 있습니다.

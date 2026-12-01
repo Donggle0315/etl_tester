@@ -24,11 +24,13 @@ defaults:
   max_diff_rows: 1000     # 실행 1회당 저장할 상세 차이 최대 행수 (건수 집계는 전체)
   # 적재 시점 표시 컬럼은 두 ETL 에서 당연히 다르므로 비교에서 제외
   exclude_columns: [IF_FLAG, IF_DATE, INTERFACE_DATE, REG_DT, UPD_DT]
+  # 값 비교 규칙. 기본은 "엄격 비교": 공백 1칸, 소수점 끝자리, 마이크로초까지 다르면 불일치.
+  # 아래 값이 기본값이며, 합의된 예외가 있는 테이블에서만 table.normalize 로 완화한다.
   normalize:
-    strip_strings: true         # CHAR 패딩/앞뒤 공백 무시
-    empty_string_as_null: true  # '' = NULL
-    float_precision: 6          # 숫자 비교 소수 자릿수 (null = 정확히 비교)
-    datetime_precision: seconds # micro | seconds | minutes | days
+    strip_strings: false          # true 면 CHAR 패딩/앞뒤 공백 무시
+    empty_string_as_null: false   # true 면 '' = NULL
+    float_precision: null         # 숫자 n 자리 반올림 후 비교 (null = 원값 그대로)
+    datetime_precision: micro     # micro | seconds | minutes | days
     case_insensitive: false
 
 # ---------------------------------------------------------------------
@@ -77,8 +79,9 @@ tables:
     anchor: "02:00"
     lag_minutes: 60
     load_condition: if_flag_date
-    normalize:
-      case_insensitive: true
+    # (예외 예시) 신규 컬럼이 CHAR→VARCHAR2 로 바뀌어 패딩 차이를 허용하기로 합의한 경우에만:
+    # normalize:
+    #   strip_strings: true
 
   - name: TB_SALES_DAILY
     description: 일매출 (최근 7일만 전체 비교)

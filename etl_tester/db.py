@@ -51,6 +51,11 @@ class Source:
         self.label = label
         self.schema = conn.schema
         self.engine: Engine = create_engine(conn.url, pool_pre_ping=True)
+        if self.engine.dialect.name == "oracle":
+            # NUMBER 를 float 로 받으면 소수점 끝자리가 유실될 수 있으므로 Decimal 로 조회
+            import oracledb
+
+            oracledb.defaults.fetch_decimals = True
 
     def qualified(self, table: str) -> str:
         return f"{self.schema}.{table}" if self.schema else table
