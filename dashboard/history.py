@@ -28,19 +28,23 @@ def show_toast() -> None:
         st.toast(msg, icon="🗑️")
 
 
-def delete_run_popover(cfg: AppConfig, run) -> None:
-    """실행 1건 삭제 (상세 화면 상단)."""
-    with st.popover("🗑️ 이 실행 삭제"):
-        st.caption(f"run_id {run.run_id} · {run.table_name} · 삭제 후에는 되돌릴 수 없습니다.")
+def delete_selected_popover(cfg: AppConfig, sel) -> None:
+    """이력 표에서 선택한 실행 삭제. sel = 선택한 행들의 runs DataFrame."""
+    ids = [int(x) for x in sel.run_id]
+    label = f"run_id {ids[0]}" if len(ids) == 1 else f"{len(ids):,}건"
+    with st.popover(f"🗑️ 선택한 {label} 삭제" if len(ids) > 1 else "🗑️ 이 실행 삭제"):
+        st.caption(f"{label} · 삭제 후에는 되돌릴 수 없습니다.")
         s = ResultStore(cfg.result_db)
-        has_detail = not isinstance(run.get("details_deleted_at"), str)
-        if has_detail and st.button("상세 내역만 삭제", key=f"del_d_{run.run_id}", width="stretch",
+        col = sel["details_deleted_at"] if "details_deleted_at" in sel else None
+        has_detail = col is None or col.isna().any()
+        tag = "_".join(map(str, ids[:5])) + f"_{len(ids)}"
+        if has_detail and st.button("상세 내역만 삭제", key=f"del_d_{tag}", width="stretch",
                                     help="차이 내역·차이 행·실행 쿼리를 지우고 요약(건수·상태)은 남깁니다"):
-            s.delete_runs(run_ids=[int(run.run_id)], details_only=True)
-            _done(f"run_id {run.run_id} 상세 내역을 삭제했습니다.")
-        if st.button("실행 전체 삭제", key=f"del_a_{run.run_id}", type="primary", width="stretch"):
-            s.delete_runs(run_ids=[int(run.run_id)])
-            _done(f"run_id {run.run_id} 을(를) 삭제했습니다.")
+            s.delete_runs(run_ids=ids, details_only=True)
+            _done(f"{label} 상세 내역을 삭제했습니다.")
+        if st.button("실행 전체 삭제", key=f"del_a_{tag}", type="primary", width="stretch"):
+            s.delete_runs(run_ids=ids)
+            _done(f"{label} 을(를) 삭제했습니다.")
 
 
 def render_delete_panel(cfg: AppConfig, all_tables: list[str]) -> None:
@@ -74,9 +78,22 @@ def render_delete_panel(cfg: AppConfig, all_tables: list[str]) -> None:
             st.markdown(f"삭제 대상: **{target:,}건**의 상세 내역 ({desc})")
         else:
             st.markdown(f"삭제 대상: **{target:,}건**의 실행 이력 ({desc})")
+        if not target:
+            # 왜 0건인지 알려 준다 (기본 기간 '30일 지난 것' 에 걸리는 경우가 대부분)
+            n_all, d_all = s.count_runs(**{**flt, "before": None})
+            t_all = d_all if scope == SCOPE_DETAIL else n_all
+            if before and t_all:
+                st.warning(f"대상 기간({age}) 조건에 맞는 실행이 없습니다. 기간 제한을 풀면 {t_all:,}건이 해당됩니다. "
+                           "'대상 기간'을 바꾸세요.")
+            elif scope == SCOPE_DETAIL and n_all:
+                st.info("조건에 맞는 실행은 이미 상세 내역이 삭제되었습니다. 실행 자체를 지우려면 '실행 이력 전체 삭제'를 고르세요.")
+            else:
+                st.info("조건에 맞는 실행이 없습니다.")
 
         # 삭제 후 확인 체크를 풀기 위해 key 를 바꾼다 (그려진 위젯 값은 직접 바꿀 수 없음)
         ok = st.checkbox("삭제한 이력은 되돌릴 수 없음을 확인했습니다", key=f"del_confirm_{st.session_state.get('del_n', 0)}")
+        if target and not ok:
+            st.caption("확인 체크를 하면 삭제 버튼이 활성화됩니다.")
         if st.button("삭제", type="primary", disabled=not (ok and target), key="del_go"):
             size0 = s.size_bytes()
             with st.spinner("삭제 중..."):

@@ -459,9 +459,9 @@ with tab_runs:
             "경고": hist.load_only_legacy + hist.load_only_new,
             "소요(초)": hist.duration_sec, "메시지": hist.message,
         })
-        st.caption("행을 선택하면 아래에 상세 차이가 표시됩니다.")
+        st.caption("행을 선택하면 아래에 상세 차이가 표시됩니다. 여러 행을 선택하면 한꺼번에 삭제할 수 있습니다.")
         ev = st.dataframe(style_status(hv), hide_index=True, width="stretch", height=320,
-                          on_select="rerun", selection_mode="single-row",
+                          on_select="rerun", selection_mode="multi-row",
                           column_config={
                               "검증 구간 시작": st.column_config.DatetimeColumn(
                                   format="MM-DD HH:mm", help="이 시각 이후(포함)에 적재된 행을 비교 (:win_start)"),
@@ -473,13 +473,19 @@ with tab_runs:
                                   width="large", help="행을 선택하면 아래에 전문이 표시됩니다"),
                           })
         rows = ev.selection.rows if ev and ev.selection else []
-        if rows:
+        if len(rows) > 1:
+            st.divider()
+            m1, m2 = st.columns([5, 1], vertical_alignment="bottom")
+            m1.markdown(f"**{len(rows):,}건 선택됨** · 상세를 보려면 1건만 선택하세요.")
+            with m2:
+                history.delete_selected_popover(cfg, hist.iloc[rows])
+        elif rows:
             run = hist.iloc[rows[0]]
             st.divider()
             h1, h2 = st.columns([5, 1], vertical_alignment="bottom")
             h1.subheader(f"{badge(run.status)} · {run.table_name} · run_id {run.run_id}")
             with h2:
-                history.delete_run_popover(cfg, run)
+                history.delete_selected_popover(cfg, hist.iloc[rows])
             st.write(f"검증 구간 **{run.win_start:%Y-%m-%d %H:%M} ~ {run.win_end:%Y-%m-%d %H:%M}** · 모드 `{run['mode']}`"
                      f" · 기존 {run.legacy_rows:,}건 / 신규 {run.new_rows:,}건")
             if run.message:
