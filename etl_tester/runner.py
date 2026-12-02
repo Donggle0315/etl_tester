@@ -195,6 +195,8 @@ class Runner:
             trigger: str = "manual") -> tuple[int, str]:
         mode = mode or rule.mode
         started = datetime.now()
+        queries = {"legacy": [], "new": []}
+        self.legacy.trace, self.new.trace = queries["legacy"], queries["new"]
         try:
             res = self._verify(rule, mode, win_start, win_end)
             finished = datetime.now()
@@ -207,7 +209,7 @@ class Runner:
                         + (", 차이 재확인 필요" if status != "PASS" else ""))
             run_id = self.store.save(table=rule.name, mode=mode, trigger=trigger, win_start=win_start,
                                      win_end=win_end, started_at=started, finished_at=finished,
-                                     status=status, result=res, message=msg.strip(" |"))
+                                     status=status, result=res, message=msg.strip(" |"), queries=queries)
             log.info("[%s] %s %s~%s → %s (legacy=%d new=%d %s)", rule.name, mode, win_start, win_end,
                      status, res.legacy_rows, res.new_rows,
                      {k: v for k, v in res.counts.items() if v})
@@ -216,7 +218,9 @@ class Runner:
             log.error("[%s] 검증 오류: %s\n%s", rule.name, e, traceback.format_exc())
             run_id = self.store.save(table=rule.name, mode=mode, trigger=trigger, win_start=win_start,
                                      win_end=win_end, started_at=started, finished_at=datetime.now(),
-                                     status=status, message=f"{type(e).__name__}: {e}")
+                                     status=status, message=f"{type(e).__name__}: {e}", queries=queries)
+        finally:
+            self.legacy.trace = self.new.trace = None
         return run_id, status
 
     # ------------------------------------------------------------------ #

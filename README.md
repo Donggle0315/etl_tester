@@ -72,7 +72,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
    - 목록에는 시각마다 검증 구간과 실행 시각이 표시됩니다. 구간이 다음 인터페이스와 겹치면 저장되지 않습니다.
    - 자정을 넘기는 운영 시간(예: 22:00~06:00)도 됩니다.
 4. **적재 판별 조건:** 템플릿을 고르거나 WHERE 절을 직접 입력합니다. 기존 DB와 신규 DB의 조건을 따로 줄 수도 있습니다.
-5. **조건 미리보기:** 날짜와 인터페이스 시각을 고르면 양쪽 DB의 대상 건수와 실제 SQL을 보여 줍니다.
+5. **조건 미리보기:** 날짜와 인터페이스 시각을 고르면 양쪽 DB의 대상 건수와 실제 SQL을 보여 줍니다. SQL의 `:win_start`, `:win_end`, `:run_time`은 실제 값으로 바꿔 보여 주므로 그대로 복사해 SQL 도구에서 실행할 수 있습니다.
 6. **저장 / 삭제:** 저장될 YAML을 미리 볼 수 있습니다. 삭제해도 검증 이력은 남습니다.
 
 > `config.yaml`의 `tables:`에 직접 적은 테이블은 화면에서 읽기 전용입니다. 화면에서 관리하려면 파일에서 지우고 화면에서 다시 등록하세요.
@@ -148,7 +148,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ## 구성
 ```
 etl_tester/      config.py (설정) · db.py (DB 조회) · compare.py (비교/판정) · runner.py (실행·스케줄) · store.py (결과 저장)
-dashboard/app.py Streamlit 대시보드 (현황 · 상태맵 · 추이 · 실행 이력/상세 diff · CSV 다운로드 · 수동 실행)
+dashboard/app.py Streamlit 대시보드 (현황 · 상태맵 · 추이 · 실행 이력/상세 diff · 실행 쿼리 · CSV 다운로드 · 수동 실행)
 config/          config.example.yaml (Oracle 예시)
 demo/            샘플 DB 생성기와 데모 설정
 ```

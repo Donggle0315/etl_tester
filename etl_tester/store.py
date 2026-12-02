@@ -1,6 +1,7 @@
 """검증 결과 저장소 (SQLite). 대시보드가 이 파일을 읽는다."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +31,8 @@ CREATE TABLE IF NOT EXISTS runs (
     load_only_legacy  INTEGER DEFAULT 0,
     load_only_new     INTEGER DEFAULT 0,
     diff_truncated    INTEGER DEFAULT 0,
-    message           TEXT
+    message           TEXT,
+    queries           TEXT                 -- 양쪽 DB 로 실행한 쿼리 (JSON: {legacy: [...], new: [...]})
 );
 CREATE INDEX IF NOT EXISTS ix_runs_table ON runs(table_name, mode, win_end);
 CREATE INDEX IF NOT EXISTS ix_runs_started ON runs(started_at);
@@ -96,6 +98,8 @@ class ResultStore:
             cols = {r[1] for r in c.execute("PRAGMA table_info(diffs)")}
             if "note" not in cols:  # 이전 버전 결과 DB 호환
                 c.execute("ALTER TABLE diffs ADD COLUMN note TEXT")
+            if "queries" not in {r[1] for r in c.execute("PRAGMA table_info(runs)")}:
+                c.execute("ALTER TABLE runs ADD COLUMN queries TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=30)
@@ -103,13 +107,14 @@ class ResultStore:
         return c
 
     def save(self, *, table: str, mode: str, trigger: str, win_start, win_end, started_at: datetime,
-             finished_at: datetime, status: str, result=None, message: str = "") -> int:
+             finished_at: datetime, status: str, result=None, message: str = "", queries: dict | None = None) -> int:
         row = {
             "table_name": table, "mode": mode, "trigger": trigger,
             "win_start": fmt(win_start), "win_end": fmt(win_end),
             "started_at": fmt(started_at), "finished_at": fmt(finished_at),
             "duration_sec": round((finished_at - started_at).total_seconds(), 3),
             "status": status, "message": message,
+            "queries": json.dumps(queries, ensure_ascii=False, default=str) if queries else None,
         }
         if result is not None:
             row.update(legacy_rows=result.legacy_rows, new_rows=result.new_rows,

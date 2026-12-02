@@ -320,18 +320,23 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
         ws = datetime.combine(d, parse_hhmm(slot))
         we = ws + timedelta(minutes=int(load))
         p3.markdown(f"<br>구간 **{ws:%m-%d %H:%M} ~ {we:%m-%d %H:%M}**", unsafe_allow_html=True)
-        if st.button("양쪽 DB 건수 조회", key=K("pv")):
-            legacy, new = _sources(cfg_path, cfg)
-            w = {"win_start": ws, "win_end": we, "run_time": datetime.now()}
-            r1, r2 = st.columns(2)
-            for col, src, c in ((r1, legacy, rule.legacy_condition), (r2, new, rule.new_condition)):
+        legacy, new = _sources(cfg_path, cfg)
+        # :run_time 은 실제 검증 시각(구간 끝 + 대기시간) 기준
+        w = {"win_start": ws, "win_end": we, "run_time": we + timedelta(minutes=int(lag))}
+        clicked = st.button("양쪽 DB 건수 조회", key=K("pv"))
+        r1, r2 = st.columns(2)
+        for col, src, c in ((r1, legacy, rule.legacy_condition), (r2, new, rule.new_condition)):
+            label = "기존 DB" if src is legacy else "신규 DB"
+            if clicked:
                 try:
-                    n = src.count(name, [c, rule.filter], w)
-                    col.metric(f"{'기존' if src is legacy else '신규'} DB", f"{n:,}건")
+                    col.metric(label, f"{src.count(name, [c, rule.filter], w):,}건")
                 except Exception as e:  # noqa: BLE001
                     col.error(f"{src.label}: {e}")
-                col.code(f"SELECT COUNT(*) FROM {src.qualified(name)}\nWHERE ({c or '1=1'})"
-                         + (f"\n  AND ({rule.filter})" if rule.filter else ""), language="sql")
+            else:
+                col.markdown(f"**{label}**")
+            col.code(src.preview_count_sql(name, [c, rule.filter], w), language="sql")
+        st.caption("쿼리는 바인드 변수(:win_start, :win_end, :run_time)를 선택한 구간의 실제 값으로 바꿔 보여 줍니다. "
+                   "그대로 복사해 SQL 도구에서 실행할 수 있습니다.")
     elif mode == "full":
         st.caption("전체 비교는 적재 조건이 없어 미리보기를 제공하지 않습니다.")
     else:

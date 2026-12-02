@@ -117,6 +117,30 @@ def plot_layout(fig: go.Figure, height: int = 320) -> go.Figure:
     return fig
 
 
+def render_queries(run) -> None:
+    """실행 상세: 양쪽 DB 로 실행한 조회 쿼리 (바인드 변수는 실제 값으로 치환되어 저장됨)."""
+    raw = run.get("queries")
+    q = json.loads(raw) if isinstance(raw, str) and raw else None
+    if not q:
+        st.caption("📜 이 실행은 쿼리 기록 기능 추가 전에 실행되어 조회 쿼리가 없습니다.")
+        return
+    lq, nq = q.get("legacy") or [], q.get("new") or []
+    with st.expander(f"📜 실행 쿼리 · 기존 DB {len(lq)}건 / 신규 DB {len(nq)}건", expanded=False):
+        st.caption("바인드 변수는 실제 값으로 바꿔 표시합니다. 그대로 복사해 SQL 도구에서 실행할 수 있습니다.")
+        cols = st.columns(2)
+        for col, label, items in ((cols[0], "기존 DB (legacy)", lq), (cols[1], "신규 DB (new)", nq)):
+            col.markdown(f"**{label}**")
+            if not items:
+                col.caption("실행한 쿼리 없음")
+            for i, it in enumerate(items, 1):
+                rows = "-" if it.get("rows") is None else f"{it['rows']:,}건"
+                col.markdown(f"{i}. {it.get('step', '')} · {rows} · {it.get('sec', 0)}초")
+                if it.get("error"):
+                    col.error(it["error"])
+                if it.get("sql"):
+                    col.code(it["sql"], language="sql")
+
+
 # --------------------------------------------------------------------------- #
 cfg_path = st.sidebar.text_input("설정 파일", _cli_config())
 try:
@@ -315,6 +339,7 @@ with tab_runs:
                      f" · 기존 {run.legacy_rows:,}건 / 신규 {run.new_rows:,}건")
             if run.message:
                 (st.error if run.status == "ERROR" else st.info)(run.message)
+            render_queries(run)
             d = load_diffs(DB, int(run.run_id))
             if d.empty:
                 st.success("저장된 차이 내역이 없습니다.")
