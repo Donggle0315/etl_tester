@@ -23,27 +23,65 @@ def store(cfg: AppConfig) -> ResultStore:
     return ResultStore(cfg.result_db)
 
 
+def _background_python() -> str:
+    """백그라운드용 파이썬 실행 파일. Windows 는 콘솔 창이 없는 pythonw.exe 를 쓴다."""
+    exe = Path(sys.executable)
+    if os.name == "nt":
+        w = exe.with_name("pythonw.exe")
+        if w.exists():
+            return str(w)
+    return str(exe)
+
+
+def _tail(path: Path, n: int = 5) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
 def start_scheduler(cfg_path: str, cfg: AppConfig) -> str | None:
     """스케줄러를 백그라운드 프로세스로 띄운다. 대시보드를 꺼도 계속 실행된다. 실패 시 오류 메시지."""
     log_dir = cfg.result_db.parent / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    out = open(log_dir / "scheduler_console.log", "ab")  # noqa: SIM115 (자식 프로세스가 사용)
-    kw: dict = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": out, "stderr": out}
+    log_file = log_dir / "scheduler_console.log"
+    out = open(log_file, "ab")  # noqa: SIM115 (자식 프로세스가 사용)
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}   # Windows 콘솔 인코딩(cp949) 영향 차단
+    kw: dict = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": out, "stderr": out, "env": env}
     if os.name == "nt":
-        kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        # DETACHED_PROCESS 는 쓰지 않는다: venv 의 python.exe 는 실제 python 을 자식으로 띄우는 런처라서
+        # 콘솔 없는 런처의 자식이 새 콘솔 창(빈 터미널)을 연다. CREATE_NO_WINDOW 는 보이지 않는 콘솔을 만들어
+        # 자식까지 물려주고, 대시보드 콘솔과도 분리되어 대시보드를 꺼도 계속 실행된다.
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kw["startupinfo"] = si
     else:
         kw["start_new_session"] = True
-    proc = subprocess.Popen([sys.executable, "-m", "etl_tester", "-c", str(Path(cfg_path).resolve()), "schedule"], **kw)
-    out.close()
     s = store(cfg)
-    for _ in range(40):                       # 최대 약 10초 동안 시작 확인
+    prev = s.scheduler_status()
+    prev_id = prev and (prev["pid"], prev["host"], prev["started_at"])
+    try:
+        proc = subprocess.Popen([_background_python(), "-m", "etl_tester", "-c", str(Path(cfg_path).resolve()),
+                                 "schedule"], **kw)
+    except OSError as e:
+        return f"스케줄러를 실행하지 못했습니다: {e}"
+    finally:
+        out.close()
+    for _ in range(60):                       # 최대 약 15초 동안 시작 확인
         time.sleep(0.25)
-        st_ = s.scheduler_status()
-        if st_ and st_["alive"] and st_["pid"] == proc.pid:
-            return None
         if proc.poll() is not None:
-            return f"스케줄러가 바로 종료되었습니다 (코드 {proc.returncode}). 로그: {log_dir / 'scheduler_console.log'}"
-    return f"스케줄러 시작을 확인하지 못했습니다. 로그: {log_dir / 'scheduler_console.log'}"
+            tail = _tail(log_file)
+            return (f"스케줄러가 바로 종료되었습니다 (코드 {proc.returncode}). 로그: {log_file}"
+                    + (f"\n\n```\n{tail}\n```" if tail else ""))
+        st_ = s.scheduler_status()
+        # pid 로 비교하지 않는다: Windows venv 런처는 Popen 의 pid 와 실제 스케줄러 pid 가 다르다.
+        # 시작 전에 등록돼 있던 것과 다른 스케줄러가 살아 있으면 이번에 띄운 것이다.
+        if st_ and st_["alive"] and (st_["pid"], st_["host"], st_["started_at"]) != prev_id:
+            return None
+    return f"스케줄러 시작을 확인하지 못했습니다. 로그: {log_file}"
 
 
 def status_line(cfg: AppConfig) -> str:
@@ -121,8 +159,16 @@ def render(cfg: AppConfig, cfg_path: str) -> None:
                            help="스케줄러 프로세스를 끝냅니다. 진행 중인 검증이 있으면 끝난 뒤 종료됩니다. "
                                 "잠시 멈추기만 하려면 위 '자동 검증 전체'를 끄세요."):
         s.scheduler_request_stop()
-        st.toast("종료 요청을 보냈습니다. 현재 검증이 끝나면 종료됩니다.", icon="⏹️")
-        time.sleep(1)
+        with st.spinner("스케줄러 종료 중..."):
+            for _ in range(60):               # 하트비트(5초)마다 요청을 확인하므로 보통 5초 안에 종료
+                time.sleep(0.25)
+                cur = s.scheduler_status()
+                if not (cur and cur["alive"]):
+                    break
+        if cur and cur["alive"]:
+            st.toast("종료 요청을 보냈습니다. 진행 중인 검증이 끝나면 종료됩니다.", icon="⏹️")
+        else:
+            st.toast("스케줄러를 종료했습니다.", icon="⏹️")
         st.rerun()
 
     # ------------------------------------------------------------------ 테이블별
@@ -158,7 +204,9 @@ def render(cfg: AppConfig, cfg_path: str) -> None:
             "상태": state,
             "모드": r.mode,
             "일정": _schedule_text(r),
-            "적재 완료(분)": r.load_minutes or r.interval_minutes,
+            "적재 완료(분)": (f"{r.load_minutes} ({'신규' if r.early_capture[0] == 'new' else '기존'} "
+                            f"{r.early_capture[1]}분에 선조회)" if r.early_capture
+                            else str(r.load_minutes or r.interval_minutes)),
             "다음 검증": nxt if (on and r.enabled and all_on) else "-",
             "마지막 자동 검증": f"{STATUS_ICON.get(lr[1], '')} {lr[1]} · {lr[0]:%m-%d %H:%M}" if lr else "-",
             "설명": r.description,

@@ -84,10 +84,14 @@ class TableRule:
     lag_minutes: int = 5              # 윈도우 종료 후 추가 대기시간
     load_minutes: int | None = None   # 적재 완료 시간: 윈도우 = [주기 시작, 주기 시작 + load_minutes)
                                       # 다음 적재 시작 전(조용한 구간)에 검증하기 위함. None = 주기 전체
+                                      # DB별로 다르면 큰 값(느린 쪽)이 들어가고, 빠른 쪽은 early_capture 로
+    # (빠른 쪽 DB, 적재 완료 분): 빠른 쪽을 적재 직후 먼저 조회해 두고, 느린 쪽 완료 시 그것만 조회해 비교
+    early_capture: tuple[str, int] | None = None
     legacy_condition: str | None = None
     new_condition: str | None = None
     filter: str | None = None         # 양쪽 공통 추가 조건 (모든 모드)
     compare_columns: tuple[str, ...] | None = None
+    presence_columns: tuple[str, ...] = ()    # 값은 비교하지 않고 양쪽에 값이 있는지만 확인 (적재 시각 컬럼 등)
     exclude_columns: tuple[str, ...] = ()
     full_interval_minutes: int | None = None  # incremental 테이블의 주기적 전체비교
     max_diff_rows: int = 1000
@@ -198,8 +202,7 @@ class AppConfig:
             raise ValueError(f"{t['name']}: incremental 모드는 load_condition 이 필요함")
 
         interval = int(t.get("interval_minutes", defaults.get("interval_minutes", 60)))
-        load = t.get("load_minutes", defaults.get("load_minutes"))
-        load = int(load) if load not in (None, "") else None
+        load, early = _parse_load(t["name"], t.get("load_minutes", defaults.get("load_minutes")))
         # load_minutes 를 쓰면 "적재 완료 후 즉시" 가 기본 (defaults.lag_minutes 는 적용하지 않음)
         lag = int(t.get("lag_minutes", 0 if load else defaults.get("lag_minutes", 5)))
         times = None
@@ -225,10 +228,13 @@ class AppConfig:
             anchor=str(t.get("anchor", defaults.get("anchor", "00:00"))),
             lag_minutes=lag,
             load_minutes=load,
+            early_capture=early,
             legacy_condition=legacy_cond,
             new_condition=new_cond,
             filter=t.get("filter"),
             compare_columns=_upper_list(compare_cols) if compare_cols else None,
+            presence_columns=tuple(c for c in _upper_list(t.get("presence_columns"))
+                                   if c not in _upper_list(t.get("keys"))),
             exclude_columns=_upper_list(defaults.get("exclude_columns")) + _upper_list(t.get("exclude_columns")),
             full_interval_minutes=t.get("full_interval_minutes"),
             max_diff_rows=int(t.get("max_diff_rows", defaults.get("max_diff_rows", 1000))),
@@ -240,6 +246,27 @@ class AppConfig:
             time_to=t.get("time_to"),
             source=t.get("_source"),
         )
+
+
+def _parse_load(name: str, raw) -> tuple[int | None, tuple[str, int] | None]:
+    """load_minutes: 숫자 하나(양쪽 공통) 또는 {legacy: 4, new: 1} (DB별 적재 완료 시간).
+
+    반환: (검증 실행 기준 = 느린 쪽 분, (빠른 쪽 DB, 분) 또는 None)
+    """
+    if raw in (None, ""):
+        return None, None
+    if not isinstance(raw, dict):
+        return int(raw), None
+    if set(raw) != {"legacy", "new"}:
+        raise ValueError(f"{name}: load_minutes 를 DB별로 쓸 때는 legacy, new 둘 다 지정 (입력: {sorted(raw)})")
+    sides = {k: int(v) for k, v in raw.items()}
+    if min(sides.values()) <= 0:
+        raise ValueError(f"{name}: load_minutes 는 1 이상이어야 함 (입력: {sides})")
+    slow = max(sides.values())
+    if sides["legacy"] == sides["new"]:
+        return slow, None
+    fast = min(sides, key=sides.get)
+    return slow, (fast, sides[fast])
 
 
 def _upper_list(v) -> tuple[str, ...]:

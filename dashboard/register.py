@@ -127,6 +127,7 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
     default_excl = {c.upper() for c in (cfg.defaults.get("exclude_columns") or [])} | {m[0] for m in LOAD_MARKERS}
     base_keys = [k.upper() for k in (base["keys"] if "keys" in base else pk) or []]
     base_cmp = [c.upper() for c in (base.get("compare_columns") or [])]
+    base_pres = [c.upper() for c in (base.get("presence_columns") or [])]
 
     col_mode = st.radio("비교 컬럼", ["전체 컬럼", "일부 컬럼 선택"], horizontal=True, key=K("colmode"),
                         index=1 if base_cmp else 0,
@@ -141,23 +142,32 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
         if c in default_excl:
             note = (note + " · " if note else "") + "적재표시 컬럼(기본 제외)"
         default_cmp = both and c not in default_excl and c not in base_keys
-        rows.append({"키": c in base_keys, "비교": (c in base_cmp) if base_cmp else default_cmp, "컬럼": c,
+        rows.append({"키": c in base_keys, "비교": (c in base_cmp) if base_cmp else default_cmp,
+                     "존재만": c in base_pres, "컬럼": c,
                      "기존 타입": ltype.get(c, "—"), "신규 타입": ntype.get(c, "—"), "비고": note})
     ed = st.data_editor(
         pd.DataFrame(rows), hide_index=True, width="stretch", key=K("cols"),
         height=min(38 * (len(rows) + 1), 420),
         disabled=["컬럼", "기존 타입", "신규 타입", "비고"] + (["비교"] if col_mode == "전체 컬럼" else []),
         column_config={"키": st.column_config.CheckboxColumn(help="비교 키 (PK). 비우면 행 전체를 비교"),
-                       "비교": st.column_config.CheckboxColumn(help="'일부 컬럼 선택'일 때 체크한 컬럼만 비교")},
+                       "비교": st.column_config.CheckboxColumn(help="'일부 컬럼 선택'일 때 체크한 컬럼만 비교"),
+                       "존재만": st.column_config.CheckboxColumn(
+                           help="값은 비교하지 않고 양쪽에 값이 있는지(NULL·빈 값이 아닌지)만 확인합니다.\n\n"
+                                "IF_DATE 같은 적재 시각 컬럼처럼 두 ETL 에서 값이 다를 수밖에 없지만 "
+                                "채워져 있어야 하는 컬럼에 씁니다. 체크하면 값 비교 대상에서는 빠집니다.")},
     )
     keys = ed.loc[ed["키"], "컬럼"].tolist()
-    selected = [c for c in ed.loc[ed["비교"], "컬럼"].tolist() if c not in keys]
+    presence = [c for c in ed.loc[ed["존재만"], "컬럼"].tolist() if c not in keys]
+    selected = [c for c in ed.loc[ed["비교"], "컬럼"].tolist() if c not in keys and c not in presence]
     one_side = [r["컬럼"] for r in rows if r["비고"].startswith(("기존에만", "신규에만"))]
-    bad_sel = [c for c in selected if c in one_side] if col_mode == "일부 컬럼 선택" else []
+    bad_sel = ([c for c in selected if c in one_side] if col_mode == "일부 컬럼 선택" else []) \
+        + [c for c in presence if c in one_side]
     m1, m2, m3 = st.columns(3)
     m1.metric("키", ", ".join(keys) or "없음")
-    m2.metric("비교 컬럼 수", len(selected) if col_mode == "일부 컬럼 선택" else
-              f"전체 ({len([r for r in rows if r['비교']])})")
+    n_val = len(selected) if col_mode == "일부 컬럼 선택" else \
+        len([r for r in rows if r["비교"] and r["컬럼"] not in presence and r["컬럼"] not in keys])
+    m2.metric("비교 컬럼 수", (f"{n_val}" if col_mode == "일부 컬럼 선택" else f"전체 ({n_val})")
+              + (f" + 존재만 {len(presence)}" if presence else ""))
     m3.metric("한쪽에만 있는 컬럼", len(one_side))
     if bad_sel:
         st.error(f"한쪽 DB 에만 있는 컬럼은 비교할 수 없습니다: {bad_sel}")
@@ -178,10 +188,30 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
     t_to = c3.time_input("운영 종료 시각 (포함)", _t(base.get("time_to"), "23:59"), step=60, key=K("to"),
                          help="시작보다 이르면 자정을 넘기는 구간으로 처리 (예: 22:00 ~ 06:00)")
     c4, c5, c6 = st.columns(3)
-    load = c4.number_input("적재 완료 시간 (분)", 1, 1440, int(base.get("load_minutes") or min(7, int(interval))),
-                           key=K("load"),
-                           help="인터페이스 시작 시각부터 몇 분 뒤까지를 이번 적재분으로 볼지.\n\n"
-                                "예) 10:00 인터페이스, 7분 → 10:00 ~ 10:07 적재분을 10:07 에 검증")
+    base_load = base.get("load_minutes")
+    per_side = isinstance(base_load, dict)
+    common_load = max(base_load.values()) if per_side else base_load
+    split_load = c4.checkbox("기존 / 신규 적재 시간 다르게", value=per_side, key=K("split_load"),
+                             help="한쪽이 훨씬 빨리 끝나면, 빠른 쪽은 적재 직후 먼저 조회해 두고 "
+                                  "느린 쪽이 끝나면 그쪽만 조회해서 비교합니다. "
+                                  "빠른 쪽이 다음 주기에 값을 덮어써도 영향이 없고 검증 시각의 부담이 줄어듭니다.")
+    load_help = ("인터페이스 시작 시각부터 몇 분 뒤까지를 이번 적재분으로 볼지.\n\n"
+                 "예) 10:00 인터페이스, 7분 → 10:00 ~ 10:07 적재분을 10:07 에 검증")
+    if split_load:
+        d1, d2 = c4.columns(2)
+        dflt = int(common_load or min(7, int(interval)))
+        bl = base_load if per_side else {"legacy": dflt, "new": dflt}
+        l_load = d1.number_input("기존 적재 (분)", 1, 1440, int(bl["legacy"]), key=K("load_l"), help=load_help)
+        n_load = d2.number_input("신규 적재 (분)", 1, 1440, int(bl["new"]), key=K("load_n"), help=load_help)
+        load = max(l_load, n_load)
+        load_entry = {"legacy": int(l_load), "new": int(n_load)}
+        if l_load != n_load:
+            fast = "신규" if n_load < l_load else "기존"
+            c4.caption(f"{fast} DB는 시작 +{min(l_load, n_load)}분에 먼저 조회, 비교는 +{load}분")
+    else:
+        load = c4.number_input("적재 완료 시간 (분)", 1, 1440, int(common_load or min(7, int(interval))),
+                               key=K("load"), help=load_help)
+        load_entry = int(load)
     lag = c5.number_input("추가 대기 (분)", 0, 1440, int(base.get("lag_minutes", 0)), key=K("lag"),
                           help="적재 완료 후 검증 시작까지 더 기다릴 시간")
     extra_txt = c6.text_input("시각 직접 추가", key=K("extra"), placeholder="예: 02:30, 14:05",
@@ -233,38 +263,63 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
     st.subheader("④ 적재 판별 조건")
     tpl_names = list(cfg.templates)
     common = set(ltype) & set(ntype)
-    guess = next((m[1] for m in LOAD_MARKERS if m[0] in common and m[1] in cfg.templates), None)
+    markers = [m[0] for m in LOAD_MARKERS]
     base_cond = base.get("load_condition")
     split = st.checkbox("기존 / 신규 DB 조건을 다르게 입력", value=isinstance(base_cond, dict), key=K("split"))
 
-    def cond_input(label: str, raw, k: str) -> str | None:
-        opts = tpl_names + [CUSTOM]
+    def col_sql(c: str) -> str:
+        return f"{c} >= :win_start AND {c} < :win_end"
+
+    def col_candidates(types: dict[str, str]) -> list[str]:
+        """이 테이블의 컬럼을 적재 시각 컬럼 후보 순서로: 적재표시 컬럼 → 날짜/시간 타입·이름 → 나머지."""
+        def rank(c: str) -> tuple:
+            t = (types.get(c) or "").upper()
+            datey = any(x in t for x in ("DATE", "TIME")) or c.endswith(("_DT", "_DATE", "_DTM", "_TIME", "_YMDHMS"))
+            return (0 if c in markers else 1 if datey else 2, list(types).index(c))
+        return sorted(types, key=rank)
+
+    def cond_input(label: str, raw, k: str, types: dict[str, str]) -> str | None:
+        cands = col_candidates(types)
+        col_opt = {f"🕒 {c}  ({types.get(c) or '?'})": c for c in cands}
+        tpl_opt = {f"📄 템플릿: {t}": t for t in tpl_names}
+        opts = list(col_opt) + list(tpl_opt) + [CUSTOM]
+        by_sql = {col_sql(c): o for o, c in col_opt.items()}
         if raw in cfg.templates:
-            idx = opts.index(raw)
+            idx = opts.index(f"📄 템플릿: {raw}")
+        elif raw and raw.strip() in by_sql:
+            idx = opts.index(by_sql[raw.strip()])
         elif raw:
             idx = len(opts) - 1
-        else:
-            idx = opts.index(guess) if guess else len(opts) - 1
+        else:   # 새 등록: 적재표시 컬럼이 있으면 그 컬럼, 없으면 날짜 컬럼 첫 번째
+            idx = 0 if cands else len(opts) - 1
         c1, c2 = st.columns([1, 2])
         choice = c1.selectbox(label, opts, index=idx, key=K(k + "_sel"),
-                              help="템플릿은 설정 파일의 load_conditions. 바인드 변수 :win_start, :win_end, :run_time 사용 가능")
+                              help="🕒 이 테이블의 컬럼: 고르면 '컬럼 >= :win_start AND 컬럼 < :win_end' 조건이 됩니다 "
+                                   "(적재 시각 컬럼과 날짜·시간 컬럼이 위쪽).\n\n"
+                                   "📄 템플릿: 설정 파일의 load_conditions.\n\n"
+                                   "직접 입력: 플래그 조건 등. 바인드 변수 :win_start, :win_end, :run_time 사용 가능")
         if choice == CUSTOM:
             v = c2.text_area("조건 (WHERE 절)", value=raw if raw and raw not in cfg.templates else "",
                              key=K(k + "_sql"), height=80,
                              placeholder="예: UPD_DT >= :win_start AND UPD_DT < :win_end AND IF_FLAG = 'Y'")
             return v.strip() or None
-        c2.code(cfg.templates[choice], language="sql")
-        return choice
+        if choice in col_opt:
+            sql = col_sql(col_opt[choice])
+            c2.code(sql, language="sql")
+            return sql
+        c2.code(cfg.templates[tpl_opt[choice]], language="sql")
+        return tpl_opt[choice]
 
     if mode == "full":
         st.caption("전체 비교는 적재 조건 없이 테이블 전체(아래 공통 필터 범위)를 비교합니다.")
         cond = None
     elif split:
-        cl = cond_input("기존 DB 조건", base_cond.get("legacy") if isinstance(base_cond, dict) else base_cond, "cl")
-        cn = cond_input("신규 DB 조건", base_cond.get("new") if isinstance(base_cond, dict) else base_cond, "cn")
+        cl = cond_input("기존 DB 조건", base_cond.get("legacy") if isinstance(base_cond, dict) else base_cond, "cl", ltype)
+        cn = cond_input("신규 DB 조건", base_cond.get("new") if isinstance(base_cond, dict) else base_cond, "cn", ntype)
         cond = {"legacy": cl, "new": cn}
     else:
-        cond = cond_input("조건", base_cond if not isinstance(base_cond, dict) else base_cond.get("legacy"), "c")
+        cond = cond_input("조건", base_cond if not isinstance(base_cond, dict) else base_cond.get("legacy"), "c",
+                          {c: ltype.get(c) or ntype.get(c) for c in all_cols if c in common})
     flt = st.text_input("공통 필터 (선택)", value=base.get("filter") or "", key=K("flt"),
                         placeholder="예: SALE_YMD >= TO_CHAR(:run_time - 7, 'YYYYMMDD')").strip() or None
 
@@ -285,12 +340,14 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
     entry["keys"] = keys
     if col_mode == "일부 컬럼 선택":
         entry["compare_columns"] = selected
+    if presence:
+        entry["presence_columns"] = presence
     entry["mode"] = mode
     entry["interval_minutes"] = int(interval)
     entry["time_from"] = t_from.strftime("%H:%M")
     entry["time_to"] = t_to.strftime("%H:%M")
     entry["times"] = sorted(times)
-    entry["load_minutes"] = int(load)
+    entry["load_minutes"] = load_entry
     entry["lag_minutes"] = int(lag)
     if cond:
         entry["load_condition"] = cond
@@ -314,9 +371,18 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
     # ------------------------------------------------------------------ 6. 조건 미리보기
     st.subheader("⑤ 조건 미리보기")
     if rule and times and mode != "full":
+        from etl_tester.runner import window_for
+
+        # 기본값: 검증 시각이 이미 지난(적재가 끝난) 가장 최근 인터페이스
+        last_ws, _ = window_for(rule, datetime.now())
+        slots_sorted = sorted(times)
+        last_hhmm = f"{last_ws:%H:%M}"
         p1, p2, p3 = st.columns([1, 1, 1])
-        d = p1.date_input("날짜", date.today(), key=K("pv_d"))
-        slot = p2.selectbox("인터페이스 시각", sorted(times), key=K("pv_t"))
+        d = p1.date_input("날짜", last_ws.date(), key=K("pv_d"))
+        slot = p2.selectbox("인터페이스 시각", slots_sorted, key=K("pv_t"),
+                            index=slots_sorted.index(last_hhmm) if last_hhmm in slots_sorted else 0,
+                            format_func=lambda x: f"{x}  (가장 최근 완료)" if x == last_hhmm and d == last_ws.date() else x,
+                            help="기본값은 적재 완료 시간(+추가 대기)이 지나 검증할 수 있는 가장 최근 인터페이스입니다.")
         ws = datetime.combine(d, parse_hhmm(slot))
         we = ws + timedelta(minutes=int(load))
         p3.markdown(f"<br>구간 **{ws:%m-%d %H:%M} ~ {we:%m-%d %H:%M}**", unsafe_allow_html=True)

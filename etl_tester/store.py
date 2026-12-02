@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS diffs (
 );
 CREATE INDEX IF NOT EXISTS ix_diffs_run ON diffs(run_id);
 
+-- 차이가 난 키의 양쪽 전체 행 (JSON {컬럼: 값}, 한쪽에 없으면 NULL)
+CREATE TABLE IF NOT EXISTS diff_rows (
+    run_id      INTEGER NOT NULL,
+    key_json    TEXT,
+    legacy_row  TEXT,
+    new_row     TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_diff_rows_run ON diff_rows(run_id);
+
 -- 자동 검증 켜기/끄기 (name='*' 는 전체). 행이 없으면 켜짐
 CREATE TABLE IF NOT EXISTS switches (
     name        TEXT PRIMARY KEY,
@@ -135,6 +144,13 @@ class ResultStore:
                     " VALUES (?,?,?,?,?,?,?,?)",
                     [(run_id, table, d.diff_type, key_json(d.key), d.column, d.legacy_value, d.new_value, d.note)
                      for d in result.diffs],
+                )
+            if result is not None and getattr(result, "rows", None):
+                from .compare import key_json
+
+                c.executemany(
+                    "INSERT INTO diff_rows (run_id, key_json, legacy_row, new_row) VALUES (?,?,?,?)",
+                    [(run_id, key_json(k), key_json(lr), key_json(nr)) for k, lr, nr in result.rows],
                 )
         return run_id
 

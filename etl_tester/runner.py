@@ -120,6 +120,18 @@ def resumed_after(rule: TableRule, wins: list[tuple[datetime, datetime]],
     return [(ws, we) for ws, we in wins if we + lag >= on_since]
 
 
+def early_window(rule: TableRule, now: datetime) -> tuple[datetime, datetime] | None:
+    """빠른 쪽 DB를 먼저 조회할 구간. 빠른 쪽 적재는 끝났고 느린 쪽 검증 시각은 아직 안 된 때만."""
+    if not rule.early_capture or rule.mode == "full":   # full 은 테이블 전체를 메모리에 들고 있게 되므로 제외
+        return None
+    _, load = _spans(rule, None)
+    lag = timedelta(minutes=rule.lag_minutes)
+    start = slot_floor(rule, now - lag - timedelta(minutes=rule.early_capture[1]))
+    if now >= start + load + lag:
+        return None
+    return start, start + load
+
+
 class SchedulerAlreadyRunning(RuntimeError):
     pass
 
@@ -134,21 +146,40 @@ class Runner:
         self.legacy = Source("legacy", cfg.legacy)
         self.new = Source("new", cfg.new)
         self.store = ResultStore(cfg.result_db)
+        self._pre: dict[tuple, dict] = {}   # (테이블, 모드, 구간 시작) → 빠른 쪽 선조회 결과
 
     def close(self) -> None:
         self.legacy.dispose()
         self.new.dispose()
 
-    def _verify(self, rule: TableRule, mode: str, win_start: datetime, win_end: datetime) -> CompareResult:
+    def _src(self, side: str) -> Source:
+        return self.legacy if side == "legacy" else self.new
+
+    def _fetch_side(self, rule: TableRule, mode: str, side: str, window: dict):
+        """한쪽 DB의 비교 대상 조회. count 모드는 건수, 그 외는 (컬럼, 행)."""
+        cond = rule.legacy_condition if side == "legacy" else rule.new_condition
+        if mode == "count":
+            return self._src(side).count(rule.name, [cond, rule.filter], window)
+        cond = cond if mode == "incremental" else None
+        cols_req = (list(dict.fromkeys(rule.keys + rule.compare_columns + rule.presence_columns))
+                    if rule.compare_columns else None)
+        return self._src(side).fetch(rule.name, [cond, rule.filter], window, cols_req)
+
+    def _verify(self, rule: TableRule, mode: str, win_start: datetime, win_end: datetime,
+                pre: dict | None = None) -> CompareResult:
+        """pre = {"side": 먼저 조회한 DB, "data": 그 결과} 가 있으면 그 DB는 다시 조회하지 않는다."""
         window = {"win_start": win_start, "win_end": win_end, "run_time": datetime.now()}
         res = CompareResult(max_diff_rows=rule.max_diff_rows)
         T = rule.name
 
+        def get(side: str):
+            if pre and pre["side"] == side:
+                return pre["data"]
+            return self._fetch_side(rule, mode, side, window)
+
         if mode == "count":
-            conds_l = [rule.legacy_condition, rule.filter]
-            conds_n = [rule.new_condition, rule.filter]
-            res.legacy_rows = self.legacy.count(T, conds_l, window)
-            res.new_rows = self.new.count(T, conds_n, window)
+            res.legacy_rows = get("legacy")
+            res.new_rows = get("new")
             if res.legacy_rows != res.new_rows:
                 res.add(Diff("COUNT_DIFF", None, "COUNT(*)", str(res.legacy_rows), str(res.new_rows)))
             else:
@@ -156,17 +187,18 @@ class Runner:
             return res
 
         incremental = mode == "incremental"
-        conds_l = [rule.legacy_condition if incremental else None, rule.filter]
-        conds_n = [rule.new_condition if incremental else None, rule.filter]
-        cols_req = list(dict.fromkeys(rule.keys + rule.compare_columns)) if rule.compare_columns else None
+        cols_req = (list(dict.fromkeys(rule.keys + rule.compare_columns + rule.presence_columns))
+                    if rule.compare_columns else None)
 
-        l_cols, l_rows = self.legacy.fetch(T, conds_l, window, cols_req)
-        n_cols, n_rows = self.new.fetch(T, conds_n, window, cols_req)
+        l_cols, l_rows = get("legacy")
+        n_cols, n_rows = get("new")
         res.legacy_rows, res.new_rows = len(l_rows), len(n_rows)
-        cols = resolve_columns(l_cols, n_cols, rule.keys, rule.compare_columns, rule.exclude_columns, res)
+        cols = resolve_columns(l_cols, n_cols, rule.keys, rule.compare_columns, rule.exclude_columns, res,
+                               rule.presence_columns)
+        pres = rule.presence_columns
 
         if not rule.keys:
-            compare_keyless(cols, l_cols, l_rows, n_cols, n_rows, rule.normalize, res)
+            compare_keyless(cols, l_cols, l_rows, n_cols, n_rows, rule.normalize, res, pres)
             if incremental:
                 res.message = "키 미지정: 적재 윈도우 내 행만 다중집합 비교"
             return res
@@ -175,7 +207,7 @@ class Runner:
         nrs = RowSet(n_cols, n_rows, rule.keys, rule.normalize)
 
         if not incremental:
-            compare_keyed(rule.keys, cols, lrs, nrs, res)
+            compare_keyed(rule.keys, cols, lrs, nrs, res, presence=pres)
             return res
 
         # 증분: 한쪽 윈도우에만 나타난 키는 상대 DB 에서 (적재조건 없이) 다시 조회
@@ -188,21 +220,65 @@ class Runner:
         if only_n:
             c, r = self.legacy.fetch_by_keys(T, rule.keys, [nrs.raw_key[k] for k in only_n], rule.filter, window, cols_req)
             lrs.merge(RowSet(c, r, rule.keys, rule.normalize))
-        compare_keyed(rule.keys, cols, lrs, nrs, res, touched_l, touched_n)
+        compare_keyed(rule.keys, cols, lrs, nrs, res, touched_l, touched_n, presence=pres)
         return res
 
+    def capture_early(self, rule: TableRule, mode: str, win_start: datetime, win_end: datetime) -> dict:
+        """빠른 쪽 DB를 적재 직후 먼저 조회해 둔다 (느린 쪽 완료 시 run(pre=...) 로 전달)."""
+        side = rule.early_capture[0]
+        trace: list[dict] = []
+        self._src(side).trace = trace
+        try:
+            now = datetime.now()
+            data = self._fetch_side(rule, mode, side, {"win_start": win_start, "win_end": win_end, "run_time": now})
+        finally:
+            self._src(side).trace = None
+        n = data if mode == "count" else len(data[1])
+        log.info("[%s] %s 선조회 %s~%s (%s DB %s건)", rule.name, mode, win_start, win_end, side, n)
+        return {"side": side, "data": data, "at": now, "queries": trace}
+
+    def late_rows(self, rule: TableRule, win_end: datetime, until: datetime) -> dict[str, int]:
+        """검증 구간 끝 ~ 다음 적재 시작 사이에 적재된 행 수 (DB별).
+
+        적재 시각이 행마다 찍히는(SYSDATE) 경우, 적재가 load_minutes 보다 오래 걸리면
+        구간 밖으로 밀린 행이 여기 잡힌다. 어느 구간에도 속하지 않으므로 0 이어야 정상.
+        """
+        out = {}
+        for side in ("legacy", "new"):
+            cond = rule.legacy_condition if side == "legacy" else rule.new_condition
+            if not cond or ":win_start" not in cond or ":win_end" not in cond:
+                continue
+            n = self._src(side).count(rule.name, [cond, rule.filter],
+                                      {"win_start": win_end, "win_end": until, "run_time": until})
+            if n:
+                out[side] = n
+        return out
+
     def run(self, rule: TableRule, win_start: datetime, win_end: datetime, *, mode: str | None = None,
-            trigger: str = "manual") -> tuple[int, str]:
+            trigger: str = "manual", pre: dict | None = None) -> tuple[int, str]:
         mode = mode or rule.mode
         started = datetime.now()
         queries = {"legacy": [], "new": []}
+        if pre:
+            queries[pre["side"]].extend({**q, "step": f"선조회 {pre['at']:%H:%M:%S} · {q['step']}"}
+                                        for q in pre["queries"])
         self.legacy.trace, self.new.trace = queries["legacy"], queries["new"]
         try:
-            res = self._verify(rule, mode, win_start, win_end)
-            finished = datetime.now()
+            res = self._verify(rule, mode, win_start, win_end, pre)
             status = res.status
             msg = res.message + (" | 상세 diff 일부만 저장됨" if res.diff_truncated else "")
+            label = {"legacy": "기존", "new": "신규"}
+            if pre:
+                msg += f" | {label[pre['side']]} DB는 적재 직후 {pre['at']:%H:%M:%S} 에 먼저 조회"
             deadline = next_load_start(rule, win_start)
+            if mode != "full" and deadline:
+                late = self.late_rows(rule, win_end, min(datetime.now(), deadline))
+                if late:
+                    if status == "PASS":   # 구간 밖으로 밀린 행은 검증되지 않았으므로 PASS 로 두지 않음
+                        status = "WARN"
+                    msg += (" | 구간 종료 후 적재된 행 " + ", ".join(f"{label[k]} {v}건" for k, v in late.items())
+                            + f" → 적재가 {win_end:%H:%M} 이후까지 진행됨, load_minutes 늘리기 검토")
+            finished = datetime.now()
             if deadline and finished > deadline:
                 when = "검증 시작" if started > deadline else "검증 완료"
                 msg += (f" | {when} 시각이 다음 적재 시작({deadline:%H:%M}) 이후 → 덮어쓰기/진행 중 적재 영향 가능"
@@ -244,8 +320,20 @@ class Runner:
             for mode, interval in jobs:
                 last = self.store.last_window_end(rule.name, mode)
                 for ws, we in resumed_after(rule, due_windows(rule, now, last, interval), on_since):
-                    self.run(rule, ws, we, mode=mode, trigger="schedule")
+                    pre = self._pre.pop((rule.name, mode, ws), None) if interval is None else None
+                    self.run(rule, ws, we, mode=mode, trigger="schedule", pre=pre)
                     done += 1
+            ew = early_window(rule, now)
+            key = ew and (rule.name, rule.mode, ew[0])
+            if ew and key not in self._pre:
+                try:
+                    self._pre[key] = self.capture_early(rule, rule.mode, *ew)
+                except Exception:  # noqa: BLE001  선조회 실패 시 검증 시각에 양쪽 함께 조회
+                    log.exception("[%s] 선조회 실패 → 검증 시각에 함께 조회", rule.name)
+                    self._pre[key] = None
+        # 쓰이지 않고 남은 선조회 정리 (자동 검증을 끈 경우 등)
+        old = now - timedelta(days=1)
+        self._pre = {k: v for k, v in self._pre.items() if k[2] > old}
         return done
 
     def reload_if_changed(self) -> bool:
@@ -262,6 +350,7 @@ class Runner:
         before = {t.name for t in self.cfg.tables}
         after = {t.name for t in new_cfg.tables}
         self.cfg, self._fingerprint = new_cfg, new_cfg.fingerprint()
+        self._pre.clear()   # 바뀐 설정(조건·컬럼)과 다른 기준으로 조회한 선조회는 쓰지 않음
         log.info("설정 변경 반영: 테이블 %d개 (추가 %s, 삭제 %s)", len(after),
                  sorted(after - before) or "-", sorted(before - after) or "-")
         for e in new_cfg.load_errors:

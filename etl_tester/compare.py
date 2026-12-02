@@ -66,6 +66,11 @@ def normalize_value(v, n: Normalize):
     return v
 
 
+def present(v) -> bool:
+    """존재 여부만 비교하는 컬럼용: NULL·빈 문자열(공백만 포함)이면 없음."""
+    return not (v is None or (isinstance(v, str) and v.strip() == ""))
+
+
 def display(v) -> str | None:
     if v is None:
         return None
@@ -137,6 +142,14 @@ class CompareResult:
     max_diff_rows: int = 1000
     diff_truncated: bool = False
     message: str = ""
+    # 차이가 난 키의 양쪽 전체 행: (키, 기존 행 {컬럼: 값} | None, 신규 행 | None). max_diff_rows 개까지
+    rows: list[tuple[dict, dict | None, dict | None]] = field(default_factory=list)
+
+    def add_row(self, key: dict, legacy: dict | None, new: dict | None) -> None:
+        if len(self.rows) < self.max_diff_rows:
+            self.rows.append((key, legacy, new))
+        else:
+            self.diff_truncated = True
 
     def add(self, d: Diff, count: bool = True) -> None:
         if count:
@@ -183,20 +196,28 @@ class RowSet:
         self.raw_key.update(other.raw_key)
 
 
+def _row_dict(cols, r) -> dict | None:
+    return None if r is None else {c: display(v) for c, v in zip(cols, r)}
+
+
 def _key_dict(keys, nk) -> dict:
     return {k: display(v) for k, v in zip(keys, nk)}
 
 
-def resolve_columns(legacy_cols, new_cols, keys, compare_columns, exclude_columns, result: CompareResult):
-    """비교 대상 컬럼 결정 + 스키마 차이 기록."""
+def resolve_columns(legacy_cols, new_cols, keys, compare_columns, exclude_columns, result: CompareResult,
+                    presence_columns=()):
+    """비교 대상 컬럼 결정 + 스키마 차이 기록. presence_columns 는 값 비교 대상에서 빠진다."""
     lset, nset = set(legacy_cols), set(new_cols)
     for k in keys:
         if k not in lset or k not in nset:
             raise ValueError(f"키 컬럼 {k} 이(가) 조회 결과에 없음 (legacy={k in lset}, new={k in nset})")
-    excl = set(exclude_columns)
+    missing = [c for c in presence_columns if c not in lset or c not in nset]
+    if missing:
+        raise ValueError(f"presence_columns(존재 여부만 비교) 중 조회 결과에 없는 컬럼: {missing}")
+    excl = set(exclude_columns) | set(presence_columns)
     if compare_columns:
         # 명시적으로 선택한 컬럼은 exclude_columns 보다 우선
-        cols = [c for c in compare_columns if c not in keys]
+        cols = [c for c in compare_columns if c not in keys and c not in presence_columns]
         missing = [c for c in cols if c not in lset or c not in nset]
         if missing:
             raise ValueError(f"compare_columns 중 조회 결과에 없는 컬럼: {missing}")
@@ -209,11 +230,14 @@ def resolve_columns(legacy_cols, new_cols, keys, compare_columns, exclude_column
 
 
 def compare_keyed(keys, cols, legacy: RowSet, new: RowSet, result: CompareResult,
-                  touched_legacy: set | None = None, touched_new: set | None = None) -> None:
-    """키 기반 비교. touched_* 가 주어지면(증분 모드) 적재 여부 경고도 판정."""
+                  touched_legacy: set | None = None, touched_new: set | None = None, presence=()) -> None:
+    """키 기반 비교. touched_* 가 주어지면(증분 모드) 적재 여부 경고도 판정.
+    presence 컬럼은 값 대신 양쪽에 값이 있는지만 비교한다."""
     n = legacy.n
     li = [legacy.cols.index(c) for c in cols]
     ni = [new.cols.index(c) for c in cols]
+    pli = [legacy.cols.index(c) for c in presence]
+    pni = [new.cols.index(c) for c in presence]
 
     for side, rs in (("legacy", legacy), ("new", new)):
         for nk, extra in rs.dups.items():
@@ -226,13 +250,18 @@ def compare_keyed(keys, cols, legacy: RowSet, new: RowSet, result: CompareResult
         all_keys = touched_legacy | touched_new
     result.compared_keys = len(all_keys)
 
+    def keep_rows(nk, a, b):
+        result.add_row(_key_dict(keys, nk), _row_dict(legacy.cols, a), _row_dict(new.cols, b))
+
     for nk in all_keys:
         a, b = legacy.by_key.get(nk), new.by_key.get(nk)
         if b is None:
             result.add(Diff("MISSING_IN_NEW", _key_dict(keys, nk)))
+            keep_rows(nk, a, None)
             continue
         if a is None:
             result.add(Diff("EXTRA_IN_NEW", _key_dict(keys, nk)))
+            keep_rows(nk, None, b)
             continue
         differs = False
         for c, x, y in zip(cols, li, ni):
@@ -243,29 +272,49 @@ def compare_keyed(keys, cols, legacy: RowSet, new: RowSet, result: CompareResult
                     differs = True
                 result.add(Diff("VALUE_DIFF", _key_dict(keys, nk), c, display(a[x]), display(b[y]),
                                 diff_note(a[x], b[y])), count=False)
+        for c, x, y in zip(presence, pli, pni):
+            pa, pb = present(a[x]), present(b[y])
+            if pa != pb:
+                if not differs:
+                    result.counts["VALUE_DIFF"] += 1
+                    differs = True
+                result.add(Diff("VALUE_DIFF", _key_dict(keys, nk), c, display(a[x]), display(b[y]),
+                                "존재 여부 차이 (" + ("값 있음" if pa else "값 없음") + " ↔ "
+                                + ("값 있음" if pb else "값 없음") + ")"), count=False)
         if differs:
+            keep_rows(nk, a, b)
             continue
         if touched_legacy is not None and nk not in touched_new:
             result.add(Diff("LOAD_ONLY_LEGACY", _key_dict(keys, nk)))
+            keep_rows(nk, a, b)
         elif touched_legacy is not None and nk not in touched_legacy:
             result.add(Diff("LOAD_ONLY_NEW", _key_dict(keys, nk)))
+            keep_rows(nk, a, b)
         else:
             result.counts["MATCH"] += 1
 
 
-def compare_keyless(cols, l_cols, l_rows, n_cols, n_rows, n: Normalize, result: CompareResult) -> None:
-    """키가 없는 테이블: 전체 행을 다중집합(multiset)으로 비교."""
+def compare_keyless(cols, l_cols, l_rows, n_cols, n_rows, n: Normalize, result: CompareResult,
+                    presence=()) -> None:
+    """키가 없는 테이블: 전체 행을 다중집합(multiset)으로 비교. presence 컬럼은 값 있음/없음으로만 비교."""
     li = [l_cols.index(c) for c in cols]
     ni = [n_cols.index(c) for c in cols]
-    ca = Counter(tuple(normalize_value(r[i], n) for i in li) for r in l_rows)
-    cb = Counter(tuple(normalize_value(r[i], n) for i in ni) for r in n_rows)
+    pli = [l_cols.index(c) for c in presence]
+    pni = [n_cols.index(c) for c in presence]
+
+    def sig(r, vi, pi):
+        return tuple(normalize_value(r[i], n) for i in vi) + tuple("값 있음" if present(r[i]) else "값 없음" for i in pi)
+
+    ca = Counter(sig(r, li, pli) for r in l_rows)
+    cb = Counter(sig(r, ni, pni) for r in n_rows)
+    names = list(cols) + list(presence)
     result.compared_keys = len(set(ca) | set(cb))
     for row, cnt in (ca - cb).items():
         for _ in range(cnt):
-            result.add(Diff("MISSING_IN_NEW", {c: display(v) for c, v in zip(cols, row)}))
+            result.add(Diff("MISSING_IN_NEW", {c: display(v) for c, v in zip(names, row)}))
     for row, cnt in (cb - ca).items():
         for _ in range(cnt):
-            result.add(Diff("EXTRA_IN_NEW", {c: display(v) for c, v in zip(cols, row)}))
+            result.add(Diff("EXTRA_IN_NEW", {c: display(v) for c, v in zip(names, row)}))
     result.counts["MATCH"] += sum((ca & cb).values())
 
 

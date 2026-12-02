@@ -49,7 +49,16 @@ DIFF_LABEL = {
     "LOAD_ONLY_LEGACY": "신규 미적재(경고)", "LOAD_ONLY_NEW": "기존 미적재(경고)",
 }
 
-st.set_page_config(page_title="ETL 검증 대시보드", page_icon="🧪", layout="wide")
+st.set_page_config(page_title="ETL 검증 대시보드", page_icon="🧪", layout="wide",
+                   initial_sidebar_state="collapsed")
+# 본문을 화면 가득 쓰고, 메뉴(탭)를 맨 위로
+st.html("""<style>
+[data-testid="stMainBlockContainer"] {
+  max-width: 100% !important; padding: 2.75rem 1.5rem 2rem 1.5rem !important;
+}
+[data-testid="stHeader"] { background: transparent !important; height: 2.5rem !important; }
+[data-testid="stSidebarCollapsedControl"], [data-testid="stSidebar"] { display: none !important; }
+</style>""")
 
 
 # --------------------------------------------------------------------------- #
@@ -81,6 +90,101 @@ def load_runs(db: str, since: str | None) -> pd.DataFrame:
 def load_diffs(db: str, run_id: int) -> pd.DataFrame:
     with sqlite3.connect(db) as c:
         return pd.read_sql_query("SELECT * FROM diffs WHERE run_id = ?", c, params=[run_id])
+
+
+@st.cache_data(ttl=20)
+def load_diff_rows(db: str, run_id: int) -> pd.DataFrame:
+    with sqlite3.connect(db) as c:
+        try:
+            return pd.read_sql_query("SELECT key_json, legacy_row, new_row FROM diff_rows WHERE run_id = ?",
+                                     c, params=[run_id])
+        except Exception:  # noqa: BLE001  이전 버전 결과 DB (테이블 없음)
+            return pd.DataFrame(columns=["key_json", "legacy_row", "new_row"])
+
+
+def render_full_rows(run, d: pd.DataFrame, show_ws: bool, detail: pd.DataFrame) -> None:
+    """차이가 난 키의 양쪽 전체 행. 불일치 컬럼은 강조."""
+    rows = load_diff_rows(DB, int(run.run_id))
+    st.markdown("#### 🧾 차이 난 행 전체 (기존 ↔ 신규)")
+    if rows.empty:
+        st.caption("저장된 전체 행이 없습니다. (키가 없는 테이블·건수 비교이거나, 전체 행 저장 기능 추가 전 실행)")
+        return
+    # 키별 유형, 불일치 컬럼
+    kinds = d.groupby("key_json").diff_type.first().map(DIFF_LABEL).to_dict()
+    bad = set(zip(d[d.diff_type == "VALUE_DIFF"].key_json, d[d.diff_type == "VALUE_DIFF"].column_name))
+    recs, cols = [], []
+    for kj, lr, nr in rows.itertuples(index=False):
+        lr, nr = (json.loads(x) if x else None for x in (lr, nr))
+        for c in list(lr or {}) + list(nr or {}):
+            if c not in cols:
+                cols.append(c)
+        key = ", ".join(f"{k}={v}" for k, v in json.loads(kj).items())
+        recs.append((kj, key, kinds.get(kj, ""), lr, nr))
+
+    from excel_export import build_workbook
+
+    info = {"테이블": run.table_name, "run_id": int(run.run_id), "상태": run.status, "모드": run["mode"],
+            "실행구분": run.trigger,
+            "검증 구간": f"{run.win_start:%Y-%m-%d %H:%M:%S} ~ {run.win_end:%Y-%m-%d %H:%M:%S} (시작 포함, 끝 미포함)",
+            "실행 시각": f"{run.started_at:%Y-%m-%d %H:%M:%S}",
+            "기존 건수": int(run.legacy_rows), "신규 건수": int(run.new_rows), "차이 난 키": len(recs),
+            "메시지": run.message or ""}
+    st.download_button(
+        "📗 엑셀로 받기 (기존·신규 전체 행, 다른 칸 강조)",
+        build_workbook(info, recs, cols, bad, detail),
+        file_name=f"diff_{run.table_name}_{run.run_id}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"frxlsx_{run.run_id}", type="primary",
+        help="시트: 차이 행(키마다 기존/신규 2줄, 값이 다른 칸 빨간색) · 차이 내역 · 실행 정보")
+
+    keys = [r[1] for r in recs]
+    pick = st.selectbox(f"행 선택 ({len(recs):,}건) — 컬럼을 세로로 놓고 비교", keys, key=f"fr_{run.run_id}")
+    kj, key, kind, lr, nr = recs[keys.index(pick)]
+    v = pd.DataFrame({
+        "컬럼": cols,
+        "기존 값": [(lr or {}).get(c) if lr is not None else "(행 없음)" for c in cols],
+        "신규 값": [(nr or {}).get(c) if nr is not None else "(행 없음)" for c in cols],
+    })
+    rule = cfg.find(run.table_name)
+    pres = set(rule.presence_columns) if rule else set()
+
+    def judge(i: int, c: str) -> str:
+        if (kj, c) in bad:
+            return "❗ 불일치"
+        if lr is None or nr is None:
+            return ""
+        if c in pres:
+            return "존재만 비교 (양쪽 값 있음)" if v.loc[i, "기존 값"] != v.loc[i, "신규 값"] else "존재만 비교"
+        return "" if v.loc[i, "기존 값"] == v.loc[i, "신규 값"] else "비교 제외·정규화로 같음"
+    v["비교"] = [judge(i, c) for i, c in enumerate(cols)]
+    if show_ws:
+        v = v.assign(**{c: v[c].map(visible_ws) for c in ("기존 값", "신규 값")})
+    st.caption(f"유형: {kind} · ❗ 표시 컬럼이 값이 다른 컬럼입니다. "
+               "'비교 제외·정규화로 같음'은 적재 시각 컬럼처럼 비교에서 빼거나 정규화 후 같아진 컬럼입니다.")
+    st.dataframe(v.style.apply(lambda r: ["background-color: #dc3c3d33; font-weight: 600"
+                                          if r["비교"].startswith("❗") else ""] * len(r), axis=1),
+                 hide_index=True, width="stretch", height=min(35 * (len(v) + 1) + 3, 420))
+
+    with st.expander(f"전체 펼쳐 보기 · 키마다 기존/신규 2줄 ({len(recs):,}건)"):
+        wide = []
+        for kj, key, kind, lr, nr in recs:
+            for side, r in (("기존", lr), ("신규", nr)):
+                wide.append({"키": key, "유형": kind, "구분": side,
+                             **({c: (r or {}).get(c) for c in cols} if r is not None else {cols[0]: "(행 없음)"})})
+        wdf = pd.DataFrame(wide, columns=["키", "유형", "구분"] + cols)
+        bad_by_key = {}
+        for k2, c2 in bad:
+            bad_by_key.setdefault(k2, set()).add(c2)
+        key_of = {r[1]: r[0] for r in recs}
+
+        def hl(row):
+            b = bad_by_key.get(key_of.get(row["키"]), set())
+            return ["background-color: #dc3c3d33; font-weight: 600" if c in b else "" for c in row.index]
+        shown = wdf.assign(**{c: wdf[c].map(visible_ws) for c in cols}) if show_ws else wdf
+        st.dataframe(shown.style.apply(hl, axis=1), hide_index=True, width="stretch", height=420)
+        st.download_button("⬇️ 전체 행 CSV", wdf.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"rows_{run.table_name}_{run.run_id}.csv", mime="text/csv",
+                           key=f"frcsv_{run.run_id}")
 
 
 def visible_ws(v):
@@ -142,46 +246,24 @@ def render_queries(run) -> None:
 
 
 # --------------------------------------------------------------------------- #
-cfg_path = st.sidebar.text_input("설정 파일", _cli_config())
+# 다른 탭에 있다 돌아와도 조회 조건이 유지되도록 (위젯이 안 그려진 실행에서는 값이 지워지므로)
+for _k in ("f_period", "f_tables", "f_status", "f_config"):
+    if _k in st.session_state:
+        st.session_state[_k] = st.session_state[_k]
+
+cfg_path = st.session_state.get("f_config") or _cli_config()
 try:
     cfg = get_config(cfg_path)
 except Exception as e:  # noqa: BLE001
     st.error(f"설정 파일을 읽을 수 없습니다: {e}")
+    cfg_path = st.text_input("설정 파일", cfg_path, key="f_config")
     st.stop()
 DB = str(cfg.result_db)
+all_tables = [t.name for t in cfg.tables]
 
 if st.session_state.pop("reg_saved_msg", None) is not None:
     st.toast(st.session_state.pop("reg_saved_text", "저장 완료"), icon="✅")
-for _e in cfg.load_errors:
-    st.sidebar.error(f"설정 오류로 제외: {_e}")
 
-st.sidebar.markdown("### 조회 조건")
-period = st.sidebar.selectbox("기간", ["최근 6시간", "최근 24시간", "최근 7일", "최근 30일", "전체"], index=1)
-hours = {"최근 6시간": 6, "최근 24시간": 24, "최근 7일": 168, "최근 30일": 720}.get(period)
-since = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S") if hours else None
-
-if not Path(DB).exists():
-    st.info("아직 검증 결과가 없습니다. `python -m etl_tester run ...` 또는 `schedule` 을 먼저 실행하세요.")
-    runs = pd.DataFrame()
-else:
-    runs = load_runs(DB, since)
-
-all_tables = [t.name for t in cfg.tables]
-sel_tables = st.sidebar.multiselect("테이블", all_tables, placeholder="전체")
-sel_status = st.sidebar.multiselect("상태", STATUS_ORDER, placeholder="전체")
-st.sidebar.caption(auto_tab.status_line(cfg) + " — '⏱️ 자동 검증' 탭에서 켜고 끕니다")
-if st.sidebar.button("🔄 새로고침", width="stretch"):
-    st.cache_data.clear()
-    st.rerun()
-
-if not runs.empty:
-    if sel_tables:
-        runs = runs[runs.table_name.isin(sel_tables)]
-    if sel_status:
-        runs = runs[runs.status.isin(sel_status)]
-
-st.title("🧪 ETL 검증 대시보드")
-st.caption(f"기존 ETL ↔ 신규 ETL 적재 결과 비교 · 결과 DB: `{DB}` · 조회 시각 {datetime.now():%Y-%m-%d %H:%M:%S}")
 
 def _on_tab_change() -> None:
     """탭 이동 시 새로고침: 결과/컬럼 캐시와 설정을 비우고 다시 읽는다 (콜백 후 자동 rerun)."""
@@ -189,16 +271,54 @@ def _on_tab_change() -> None:
     get_config.clear()
 
 
-tab_overview, tab_auto, tab_trend, tab_runs, tab_manual, tab_reg = st.tabs(
-    ["📋 테이블 현황", "⏱️ 자동 검증", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행", "🗂️ 테이블 등록"],
-    key="main_tab", on_change=_on_tab_change)
+TABS = ["📋 테이블 현황", "⏱️ 자동 검증", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행", "🗂️ 테이블 등록",
+        "📖 검증 내용"]
+tabs = st.tabs(TABS, key="main_tab", on_change=_on_tab_change)
+tab_overview, tab_auto, tab_trend, tab_runs, tab_manual, tab_reg, tab_rules = tabs
+for _e in cfg.load_errors:
+    st.error(f"설정 오류로 제외: {_e}")
+
+# 조회 조건: 결과를 보는 탭(현황·추이·이력)에서 메뉴 바로 아래에 표시
+PERIODS = {"최근 6시간": 6, "최근 24시간": 24, "최근 7일": 168, "최근 30일": 720, "전체": None}
+open_tab = next((t for t in tabs if t.open), tab_overview)
+if open_tab in (tab_overview, tab_trend, tab_runs):
+    with open_tab:
+        f1, f2, f3, f4, f5 = st.columns([1.2, 3, 2, 0.9, 0.9], vertical_alignment="bottom")
+        f1.selectbox("실행 기간", list(PERIODS), index=1, key="f_period",
+                     help="검증을 실행한 시각 기준입니다. 검증 구간(적재 시각)과는 다를 수 있습니다.")
+        f2.multiselect("테이블", all_tables, placeholder="전체", key="f_tables")
+        f3.multiselect("상태", STATUS_ORDER, placeholder="전체", key="f_status")
+        if f4.button("🔄 새로고침", width="stretch"):
+            st.cache_data.clear()
+            st.rerun()
+        with f5.popover("⚙️ 설정", width="stretch"):
+            st.text_input("설정 파일", cfg_path, key="f_config")
+            st.caption(f"결과 DB: `{DB}`")
+        st.caption(f"{auto_tab.status_line(cfg)} · 조회 시각 {datetime.now():%Y-%m-%d %H:%M:%S}")
+
+hours = PERIODS.get(st.session_state.get("f_period", "최근 24시간"))
+since = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S") if hours else None
+sel_tables = st.session_state.get("f_tables") or []
+sel_status = st.session_state.get("f_status") or []
+
+if not Path(DB).exists():
+    runs = pd.DataFrame()
+else:
+    runs = load_runs(DB, since)
+if not runs.empty:
+    if sel_tables:
+        runs = runs[runs.table_name.isin(sel_tables)]
+    if sel_status:
+        runs = runs[runs.status.isin(sel_status)]
+NO_RESULT = ("아직 검증 결과가 없습니다. `python -m etl_tester run ...` 또는 `schedule` 을 먼저 실행하세요."
+             if not Path(DB).exists() else "조회 조건에 해당하는 실행 결과가 없습니다.")
 
 # --------------------------------------------------------------------------- #
 # 테이블 현황
 # --------------------------------------------------------------------------- #
 with tab_overview:
     if runs.empty:
-        st.info("조회 조건에 해당하는 실행 결과가 없습니다.")
+        st.info(NO_RESULT)
     else:
         latest = runs.sort_values("run_id").groupby(["table_name", "mode"]).tail(1)
         n_tables = latest.table_name.nunique()
@@ -220,7 +340,7 @@ with tab_overview:
             "상태": show.status.map(badge),
             "테이블": show.table_name,
             "모드": show["mode"],
-            "윈도우": show.win_start.dt.strftime("%m-%d %H:%M") + " ~ " + show.win_end.dt.strftime("%m-%d %H:%M"),
+            "검증 구간": show.win_start.dt.strftime("%m-%d %H:%M") + " ~ " + show.win_end.dt.strftime("%m-%d %H:%M"),
             "기존 건수": show.legacy_rows, "신규 건수": show.new_rows,
             "일치": show.matched, "누락": show.missing_in_new, "신규만": show.extra_in_new,
             "값불일치": show.value_diff, "키중복": show.dup_key, "건수차": show.count_diff,
@@ -229,7 +349,9 @@ with tab_overview:
             "메시지": show.message,
             "run_id": show.run_id,
         })
-        st.dataframe(style_status(view), hide_index=True, width="stretch")
+        st.dataframe(style_status(view), hide_index=True, width="stretch",
+                     column_config={"메시지": st.column_config.TextColumn(
+                         width="large", help="전문은 '실행 이력 · 상세' 탭에서 행을 선택하면 볼 수 있습니다")})
 
         st.subheader("테이블 × 시간 상태 맵")
         st.caption("각 칸은 해당 시간대 실행 중 가장 나쁜 상태입니다. 칸에 마우스를 올리면 상세를 볼 수 있습니다.")
@@ -266,7 +388,7 @@ with tab_auto:
 # --------------------------------------------------------------------------- #
 with tab_trend:
     if runs.empty:
-        st.info("조회 조건에 해당하는 실행 결과가 없습니다.")
+        st.info(NO_RESULT)
     else:
         span_h = (runs.started_at.max() - runs.started_at.min()).total_seconds() / 3600
         freq = st.radio("집계 단위", ["10분", "1시간", "1일"], index=1 if span_h <= 72 else 2, horizontal=True)
@@ -310,15 +432,15 @@ with tab_trend:
 # --------------------------------------------------------------------------- #
 with tab_runs:
     if runs.empty:
-        st.info("조회 조건에 해당하는 실행 결과가 없습니다.")
+        st.info(NO_RESULT)
     else:
-        only_bad = st.toggle("실패·경고만 보기", value=True)
+        only_bad = st.toggle("실패·경고만 보기", value=False)
         hist = runs[runs.status != "PASS"] if only_bad else runs
         hv = pd.DataFrame({
             "run_id": hist.run_id,
             "상태": hist.status.map(badge),
             "테이블": hist.table_name, "모드": hist["mode"], "실행구분": hist.trigger,
-            "윈도우 시작": hist.win_start, "윈도우 종료": hist.win_end,
+            "검증 구간 시작": hist.win_start, "검증 구간 끝": hist.win_end, "실행 시각": hist.started_at,
             "기존": hist.legacy_rows, "신규": hist.new_rows, "일치": hist.matched,
             "누락": hist.missing_in_new, "신규만": hist.extra_in_new, "값불일치": hist.value_diff,
             "키중복": hist.dup_key, "건수차": hist.count_diff,
@@ -328,14 +450,22 @@ with tab_runs:
         st.caption("행을 선택하면 아래에 상세 차이가 표시됩니다.")
         ev = st.dataframe(style_status(hv), hide_index=True, width="stretch", height=320,
                           on_select="rerun", selection_mode="single-row",
-                          column_config={"윈도우 시작": st.column_config.DatetimeColumn(format="MM-DD HH:mm"),
-                                         "윈도우 종료": st.column_config.DatetimeColumn(format="MM-DD HH:mm")})
+                          column_config={
+                              "검증 구간 시작": st.column_config.DatetimeColumn(
+                                  format="MM-DD HH:mm", help="이 시각 이후(포함)에 적재된 행을 비교 (:win_start)"),
+                              "검증 구간 끝": st.column_config.DatetimeColumn(
+                                  format="MM-DD HH:mm", help="이 시각 전(미포함)까지 적재된 행을 비교 (:win_end)"),
+                              "실행 시각": st.column_config.DatetimeColumn(
+                                  format="MM-DD HH:mm:ss", help="검증을 실행한 시각"),
+                              "메시지": st.column_config.TextColumn(
+                                  width="large", help="행을 선택하면 아래에 전문이 표시됩니다"),
+                          })
         rows = ev.selection.rows if ev and ev.selection else []
         if rows:
             run = hist.iloc[rows[0]]
             st.divider()
             st.subheader(f"{badge(run.status)} · {run.table_name} · run_id {run.run_id}")
-            st.write(f"윈도우 **{run.win_start:%Y-%m-%d %H:%M} ~ {run.win_end:%Y-%m-%d %H:%M}** · 모드 `{run['mode']}`"
+            st.write(f"검증 구간 **{run.win_start:%Y-%m-%d %H:%M} ~ {run.win_end:%Y-%m-%d %H:%M}** · 모드 `{run['mode']}`"
                      f" · 기존 {run.legacy_rows:,}건 / 신규 {run.new_rows:,}건")
             if run.message:
                 (st.error if run.status == "ERROR" else st.info)(run.message)
@@ -378,6 +508,7 @@ with tab_runs:
                     st.caption("CSV 는 공백 표시 없이 원본 값 그대로 저장됩니다.")
                     st.download_button("⬇️ CSV 다운로드", dv.to_csv(index=False).encode("utf-8-sig"),
                                        file_name=f"diff_{run.table_name}_{run.run_id}.csv", mime="text/csv")
+                render_full_rows(run, d, show_ws, detail)
                 if run.diff_truncated:
                     st.warning("차이가 max_diff_rows 를 넘어 일부만 저장되었습니다. 건수는 전체 기준입니다.")
 
@@ -426,3 +557,12 @@ with tab_reg:
         st.rerun()
 
     render_register(cfg, cfg_path, _on_saved)
+
+# --------------------------------------------------------------------------- #
+# 검증 내용
+# --------------------------------------------------------------------------- #
+with tab_rules:
+    import rules as rules_tab  # noqa: E402
+    from register import _columns  # noqa: E402
+
+    rules_tab.render(cfg, cfg_path, columns_fn=lambda t: _columns(cfg_path, t, cfg))
