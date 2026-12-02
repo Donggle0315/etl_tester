@@ -9,6 +9,7 @@
   python -m etl_tester -c config/config.yaml schedule                          # 상시 실행
   python -m etl_tester -c config/config.yaml discover 'TB_%' -o config/tables/auto.yaml  # 설정 자동 생성
   python -m etl_tester -c config/config.yaml run --table TB_NEW --keys ID --condition if_date  # 설정에 없는 테이블
+  python -m etl_tester -c config/config.yaml purge --days 30 --details-only     # 30일 지난 상세 내역 삭제
 """
 from __future__ import annotations
 
@@ -122,6 +123,14 @@ def main(argv=None) -> int:
     s = sub.add_parser("schedule", help="적재주기마다 자동 검증 (상시 실행)")
     s.add_argument("--poll", type=int, default=10, help="스케줄 확인 주기(초)")
 
+    pg = sub.add_parser("purge", help="검증 이력 삭제")
+    pg.add_argument("--days", type=int, help="실행한 지 N일 지난 이력만 (미지정 시 기간 제한 없음)")
+    pg.add_argument("--table", action="append", help="테이블명 (여러 번 지정 가능)")
+    pg.add_argument("--status", action="append", choices=["PASS", "WARN", "FAIL", "ERROR"])
+    pg.add_argument("--details-only", action="store_true",
+                    help="요약(건수·상태)은 두고 차이 내역·차이 행·실행 쿼리만 삭제")
+    pg.add_argument("-y", "--yes", action="store_true", help="확인 없이 삭제")
+
     a = p.parse_args(argv)
     cfg = load_config(a.config)
     _setup_logging(cfg.result_db.parent / "logs", a.verbose)
@@ -135,6 +144,28 @@ def main(argv=None) -> int:
                   f"키={','.join(t.keys) or '(없음)'}  {t.description}")
         for e in cfg.load_errors:
             print(f"[설정 오류, 건너뜀] {e}")
+        return 0
+
+    if a.cmd == "purge":
+        from .store import ResultStore
+
+        store = ResultStore(cfg.result_db)
+        flt = {"before": datetime.now() - timedelta(days=a.days) if a.days is not None else None,
+               "tables": [t.strip().upper() for t in a.table or []], "statuses": a.status}
+        n, with_detail = store.count_runs(**flt)
+        what = "상세 내역(차이 내역·차이 행·쿼리)" if a.details_only else "실행 이력 전체"
+        target = n if not a.details_only else with_detail
+        if not target:
+            print("삭제할 이력이 없습니다.")
+            return 0
+        if not a.yes:
+            ans = input(f"{target:,}건의 {what}을(를) 삭제합니다. 계속할까요? [y/N] ")
+            if ans.strip().lower() not in ("y", "yes"):
+                print("취소했습니다.")
+                return 1
+        before = store.size_bytes()
+        store.delete_runs(details_only=a.details_only, **flt)
+        print(f"{target:,}건 삭제 완료 · 결과 DB {before / 1048576:.1f}MB → {store.size_bytes() / 1048576:.1f}MB")
         return 0
 
     for e in cfg.load_errors:

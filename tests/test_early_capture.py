@@ -96,6 +96,42 @@ class EarlyCapture(unittest.TestCase):
         self.assertEqual(status, "WARN", msg)
         self.assertIn("구간 종료 후 적재된 행 기존 1건", msg)
 
+    def test_fast_side_loaded_after_capture(self):
+        """빠른 쪽 적재가 선조회 이후까지 이어지면 WARN + 빠른 쪽 load_minutes 안내"""
+        self.load("new", [(1, "a", at(0, 5))])
+        self.runner.tick(at(1))                                             # 선조회: 1건
+        self.load("new", [(2, "a", at(1, 20))])                             # 선조회 후 추가 적재 (구간 안)
+        self.load("legacy", [(1, "a", at(3, 30)), (2, "a", at(3, 40))])
+        self.runner.clock = lambda: at(4, 10)                               # 다음 적재(10:05) 전에 검증
+        self.runner.tick(at(4))
+        status, msg = self.last()
+        self.assertEqual(status, "WARN", msg)
+        self.assertIn("신규 DB 선조회 이후 건수 변경 1 → 2건", msg)
+        self.assertIn("'미적재' 경고 일부는 이 때문", msg)
+
+    def test_no_recount_after_next_load(self):
+        """다음 적재가 시작된 뒤 검증하면 건수 재확인은 하지 않음 (덮어쓰기로 건수가 바뀌므로)"""
+        self.load("new", [(1, "a", at(0, 5))])
+        self.runner.tick(at(1))
+        self.load("new", [(2, "a", at(1, 20))])
+        self.load("legacy", [(1, "a", at(3, 30)), (2, "a", at(3, 40))])
+        self.runner.clock = lambda: at(5, 30)
+        self.runner.tick(at(5, 30))
+        self.assertNotIn("건수 변경", self.last()[1])
+
+    def test_post_check_failure_keeps_result(self):
+        """구간 후 적재 확인 쿼리가 실패해도 비교 결과(PASS)는 유지하고 안내만 붙임"""
+        self.load("new", [(1, "a", at(0, 5))])
+        self.load("legacy", [(1, "a", at(3, 30))])
+
+        def boom(*a, **k):
+            raise RuntimeError("권한 없음")
+        self.runner.late_rows = boom
+        self.runner.run(self.rule, S, at(4))
+        status, msg = self.last()
+        self.assertEqual(status, "PASS", msg)
+        self.assertIn("구간 종료 후 적재 확인 실패(RuntimeError: 권한 없음)", msg)
+
     def test_invalid(self):
         with self.assertRaises(ValueError):
             self.runner.cfg.build_rule({"name": "X", "keys": ["ID"], "mode": "full", "interval_minutes": 5,

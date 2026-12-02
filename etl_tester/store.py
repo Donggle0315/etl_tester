@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS diff_rows (
 );
 CREATE INDEX IF NOT EXISTS ix_diff_rows_run ON diff_rows(run_id);
 
+-- 자동 검증 진행 위치 (이력을 지워도 이미 검증한 구간을 다시 검증하지 않도록 따로 보관)
+CREATE TABLE IF NOT EXISTS progress (
+    table_name    TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    last_win_end  TEXT NOT NULL,
+    PRIMARY KEY (table_name, mode)
+);
+
 -- 자동 검증 켜기/끄기 (name='*' 는 전체). 행이 없으면 켜짐
 CREATE TABLE IF NOT EXISTS switches (
     name        TEXT PRIMARY KEY,
@@ -107,8 +115,11 @@ class ResultStore:
             cols = {r[1] for r in c.execute("PRAGMA table_info(diffs)")}
             if "note" not in cols:  # 이전 버전 결과 DB 호환
                 c.execute("ALTER TABLE diffs ADD COLUMN note TEXT")
-            if "queries" not in {r[1] for r in c.execute("PRAGMA table_info(runs)")}:
+            run_cols = {r[1] for r in c.execute("PRAGMA table_info(runs)")}
+            if "queries" not in run_cols:
                 c.execute("ALTER TABLE runs ADD COLUMN queries TEXT")
+            if "details_deleted_at" not in run_cols:   # 상세(차이 내역·행·쿼리)만 삭제한 시각
+                c.execute("ALTER TABLE runs ADD COLUMN details_deleted_at TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=30)
@@ -152,14 +163,84 @@ class ResultStore:
                     "INSERT INTO diff_rows (run_id, key_json, legacy_row, new_row) VALUES (?,?,?,?)",
                     [(run_id, key_json(k), key_json(lr), key_json(nr)) for k, lr, nr in result.rows],
                 )
+            if trigger == "schedule" and status != "ERROR" and win_end is not None:
+                c.execute("INSERT INTO progress (table_name, mode, last_win_end) VALUES (?,?,?) "
+                          "ON CONFLICT(table_name, mode) DO UPDATE SET last_win_end=MAX(last_win_end, excluded.last_win_end)",
+                          (table, mode, fmt(win_end)))
         return run_id
 
     def last_window_end(self, table: str, mode: str) -> datetime | None:
         with self._conn() as c:
             r = c.execute(
-                "SELECT MAX(win_end) FROM runs WHERE table_name=? AND mode=? AND trigger='schedule' "
-                "AND status <> 'ERROR'", (table, mode)).fetchone()
+                "SELECT MAX(w) FROM ("
+                " SELECT MAX(win_end) AS w FROM runs WHERE table_name=? AND mode=? AND trigger='schedule'"
+                " AND status <> 'ERROR'"
+                " UNION ALL SELECT last_win_end FROM progress WHERE table_name=? AND mode=?)",
+                (table, mode, table, mode)).fetchone()
         return datetime.strptime(r[0], TS) if r and r[0] else None
+
+    # ------------------------------------------------------------------ #
+    # 이력 삭제
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _where(run_ids=None, before: datetime | None = None, tables=None, statuses=None,
+               triggers=None) -> tuple[str, list]:
+        """삭제 대상 조건. 아무 조건도 없으면 전체."""
+        parts, params = [], []
+        for col, vals in (("run_id", run_ids), ("table_name", tables), ("status", statuses), ("trigger", triggers)):
+            if vals:
+                vals = list(vals)
+                parts.append(f"{col} IN ({', '.join('?' for _ in vals)})")
+                params += vals
+        if before is not None:
+            parts.append("started_at < ?")
+            params.append(fmt(before))
+        return (" WHERE " + " AND ".join(parts)) if parts else "", params
+
+    def count_runs(self, **flt) -> tuple[int, int]:
+        """조건에 맞는 (실행 수, 그중 상세가 남아 있는 실행 수)."""
+        where, params = self._where(**flt)
+        with self._conn() as c:
+            n, d = c.execute(f"SELECT COUNT(*), SUM(details_deleted_at IS NULL) FROM runs{where}", params).fetchone()
+        return int(n or 0), int(d or 0)
+
+    def delete_runs(self, *, details_only: bool = False, vacuum: bool = True, **flt) -> int:
+        """검증 이력 삭제. details_only=True 면 요약(건수·상태)은 두고 차이 내역·차이 행·쿼리만 지운다.
+
+        자동 검증 진행 위치(progress)는 지우지 않으므로 이미 검증한 구간을 다시 검증하지 않는다.
+        반환: 대상 실행 수
+        """
+        where, params = self._where(**flt)
+        sub = f"SELECT run_id FROM runs{where}"
+        with self._conn() as c:
+            # 진행 위치가 runs 에만 있던 이전 버전 결과 DB → 지우기 전에 progress 로 옮겨 둔다
+            c.execute("INSERT INTO progress (table_name, mode, last_win_end) "
+                      "SELECT table_name, mode, MAX(win_end) FROM runs WHERE trigger='schedule' AND status <> 'ERROR' "
+                      "AND win_end IS NOT NULL GROUP BY table_name, mode "
+                      "ON CONFLICT(table_name, mode) DO UPDATE SET last_win_end=MAX(last_win_end, excluded.last_win_end)")
+            n = c.execute(f"SELECT COUNT(*) FROM runs{where}", params).fetchone()[0]
+            c.execute(f"DELETE FROM diffs WHERE run_id IN ({sub})", params)
+            c.execute(f"DELETE FROM diff_rows WHERE run_id IN ({sub})", params)
+            if details_only:
+                c.execute(f"UPDATE runs SET queries=NULL, details_deleted_at=? WHERE run_id IN ({sub}) "
+                          "AND details_deleted_at IS NULL", [fmt(datetime.now())] + params)
+            else:
+                c.execute(f"DELETE FROM runs{where}", params)
+        if vacuum and n:
+            self.vacuum()
+        return n
+
+    def vacuum(self) -> None:
+        """삭제한 공간을 파일에서 실제로 줄인다."""
+        c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            c.execute("VACUUM")
+        finally:
+            c.close()
+
+    def size_bytes(self) -> int:
+        return sum(p.stat().st_size for p in (self.path, Path(f"{self.path}-wal")) if p.exists())
 
     # ------------------------------------------------------------------ #
     # 자동 검증 켜기/끄기

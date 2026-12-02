@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "dashboard"))
 
 import auto as auto_tab  # noqa: E402
+import history  # noqa: E402
 from etl_tester.config import load_config  # noqa: E402
 
 # 상태 색상: 예약된 status 팔레트 (항상 아이콘 + 라벨과 함께 사용)
@@ -79,11 +80,21 @@ def get_config(path: str):
 @st.cache_data(ttl=20)
 def load_runs(db: str, since: str | None) -> pd.DataFrame:
     with sqlite3.connect(db) as c:
-        q = "SELECT * FROM runs" + (" WHERE started_at >= ?" if since else "") + " ORDER BY run_id DESC"
+        # 실행 쿼리 기록(queries)은 크므로 목록에서는 읽지 않고 상세에서 실행 1건만 읽는다
+        cols = [r[1] for r in c.execute("PRAGMA table_info(runs)") if r[1] != "queries"]
+        q = (f"SELECT {', '.join(cols)} FROM runs" + (" WHERE started_at >= ?" if since else "")
+             + " ORDER BY run_id DESC")
         df = pd.read_sql_query(q, c, params=[since] if since else None)
     for col in ("win_start", "win_end", "started_at", "finished_at"):
         df[col] = pd.to_datetime(df[col])
     return df
+
+
+@st.cache_data(ttl=20)
+def load_queries(db: str, run_id: int) -> str | None:
+    with sqlite3.connect(db) as c:
+        r = c.execute("SELECT queries FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    return r[0] if r else None
 
 
 @st.cache_data(ttl=20)
@@ -223,7 +234,7 @@ def plot_layout(fig: go.Figure, height: int = 320) -> go.Figure:
 
 def render_queries(run) -> None:
     """실행 상세: 양쪽 DB 로 실행한 조회 쿼리 (바인드 변수는 실제 값으로 치환되어 저장됨)."""
-    raw = run.get("queries")
+    raw = load_queries(DB, int(run.run_id))
     q = json.loads(raw) if isinstance(raw, str) and raw else None
     if not q:
         st.caption("📜 이 실행은 쿼리 기록 기능 추가 전에 실행되어 조회 쿼리가 없습니다.")
@@ -431,6 +442,7 @@ with tab_trend:
 # 실행 이력 · 상세
 # --------------------------------------------------------------------------- #
 with tab_runs:
+    history.show_toast()
     if runs.empty:
         st.info(NO_RESULT)
     else:
@@ -464,14 +476,25 @@ with tab_runs:
         if rows:
             run = hist.iloc[rows[0]]
             st.divider()
-            st.subheader(f"{badge(run.status)} · {run.table_name} · run_id {run.run_id}")
+            h1, h2 = st.columns([5, 1], vertical_alignment="bottom")
+            h1.subheader(f"{badge(run.status)} · {run.table_name} · run_id {run.run_id}")
+            with h2:
+                history.delete_run_popover(cfg, run)
             st.write(f"검증 구간 **{run.win_start:%Y-%m-%d %H:%M} ~ {run.win_end:%Y-%m-%d %H:%M}** · 모드 `{run['mode']}`"
                      f" · 기존 {run.legacy_rows:,}건 / 신규 {run.new_rows:,}건")
             if run.message:
                 (st.error if run.status == "ERROR" else st.info)(run.message)
-            render_queries(run)
-            d = load_diffs(DB, int(run.run_id))
-            if d.empty:
+            deleted_at = run.get("details_deleted_at")
+            if isinstance(deleted_at, str) and deleted_at:
+                st.caption(f"🗑️ 상세 내역(차이 내역·차이 행·실행 쿼리)은 {deleted_at} 에 삭제되었습니다. "
+                           "위 건수와 상태는 삭제 전 검증 결과입니다.")
+                d = None
+            else:
+                render_queries(run)
+                d = load_diffs(DB, int(run.run_id))
+            if d is None:
+                pass
+            elif d.empty:
                 st.success("저장된 차이 내역이 없습니다.")
             else:
                 keys = d.key_json.map(lambda s: json.loads(s) if s else {})
@@ -511,6 +534,9 @@ with tab_runs:
                 render_full_rows(run, d, show_ws, detail)
                 if run.diff_truncated:
                     st.warning("차이가 max_diff_rows 를 넘어 일부만 저장되었습니다. 건수는 전체 기준입니다.")
+
+    st.divider()
+    history.render_delete_panel(cfg, all_tables)
 
 # --------------------------------------------------------------------------- #
 # 수동 실행

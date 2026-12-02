@@ -147,6 +147,7 @@ class Runner:
         self.new = Source("new", cfg.new)
         self.store = ResultStore(cfg.result_db)
         self._pre: dict[tuple, dict] = {}   # (테이블, 모드, 구간 시작) → 빠른 쪽 선조회 결과
+        self.clock = datetime.now            # 사후 확인(선조회 재확인 등)의 현재 시각 (테스트에서 바꿔 씀)
 
     def close(self) -> None:
         self.legacy.dispose()
@@ -237,6 +238,16 @@ class Runner:
         log.info("[%s] %s 선조회 %s~%s (%s DB %s건)", rule.name, mode, win_start, win_end, side, n)
         return {"side": side, "data": data, "at": now, "queries": trace}
 
+    def recount_early(self, rule: TableRule, mode: str, pre: dict, win_start: datetime,
+                      win_end: datetime) -> tuple[int, int]:
+        """선조회한 빠른 쪽 DB의 구간 건수를 지금 다시 센다. (현재 건수, 선조회 건수)"""
+        side = pre["side"]
+        pre_n = pre["data"] if mode == "count" else len(pre["data"][1])
+        cond = rule.legacy_condition if side == "legacy" else rule.new_condition
+        now_n = self._src(side).count(rule.name, [cond if mode != "full" else None, rule.filter],
+                                      {"win_start": win_start, "win_end": win_end, "run_time": datetime.now()})
+        return now_n, pre_n
+
     def late_rows(self, rule: TableRule, win_end: datetime, until: datetime) -> dict[str, int]:
         """검증 구간 끝 ~ 다음 적재 시작 사이에 적재된 행 수 (DB별).
 
@@ -268,11 +279,33 @@ class Runner:
             status = res.status
             msg = res.message + (" | 상세 diff 일부만 저장됨" if res.diff_truncated else "")
             label = {"legacy": "기존", "new": "신규"}
+            deadline = next_load_start(rule, win_start)
             if pre:
                 msg += f" | {label[pre['side']]} DB는 적재 직후 {pre['at']:%H:%M:%S} 에 먼저 조회"
-            deadline = next_load_start(rule, win_start)
+            # 선조회 이후에도 빠른 쪽 적재가 이어졌는지 (빠른 쪽 load_minutes 가 짧게 잡힌 경우).
+            # 다음 적재가 시작된 뒤에는 덮어쓰기로 건수가 바뀌므로 확인하지 않는다.
+            if pre and mode != "full" and not (deadline and self.clock() >= deadline):
+                try:
+                    now_n, pre_n = self.recount_early(rule, mode, pre, win_start, win_end)
+                    if now_n != pre_n:
+                        if status == "PASS":
+                            status = "WARN"
+                        fast = label[pre["side"]]
+                        why = (f"{fast} 적재가 {pre['at']:%H:%M:%S} 이후까지 진행됨, {fast} load_minutes 늘리기 검토"
+                               if now_n > pre_n else "선조회 이후 구간 내 행이 삭제·변경됨, 차이 재확인 필요")
+                        msg += (f" | {fast} DB 선조회 이후 건수 변경 {pre_n:,} → {now_n:,}건 → {why}"
+                                + (" ('미적재' 경고 일부는 이 때문일 수 있음)" if res.counts.get("LOAD_ONLY_LEGACY")
+                                   or res.counts.get("LOAD_ONLY_NEW") else ""))
+                except Exception as e:  # noqa: BLE001  비교는 끝났으므로 판정은 유지하고 안내만
+                    log.warning("[%s] 선조회 건수 재확인 실패: %s", rule.name, e)
+                    msg += f" | 선조회 건수 재확인 실패({type(e).__name__}: {e})"
             if mode != "full" and deadline:
-                late = self.late_rows(rule, win_end, min(datetime.now(), deadline))
+                try:
+                    late = self.late_rows(rule, win_end, min(self.clock(), deadline))
+                except Exception as e:  # noqa: BLE001  비교는 끝났으므로 판정은 유지하고 안내만
+                    log.warning("[%s] 구간 종료 후 적재 확인 실패: %s", rule.name, e)
+                    late = {}
+                    msg += f" | 구간 종료 후 적재 확인 실패({type(e).__name__}: {e})"
                 if late:
                     if status == "PASS":   # 구간 밖으로 밀린 행은 검증되지 않았으므로 PASS 로 두지 않음
                         status = "WARN"
