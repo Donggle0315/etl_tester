@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "dashboard"))
 
+import auto as auto_tab  # noqa: E402
 from etl_tester.config import load_config  # noqa: E402
 
 # 상태 색상: 예약된 status 팔레트 (항상 아이콘 + 라벨과 함께 사용)
@@ -144,6 +145,7 @@ else:
 all_tables = [t.name for t in cfg.tables]
 sel_tables = st.sidebar.multiselect("테이블", all_tables, placeholder="전체")
 sel_status = st.sidebar.multiselect("상태", STATUS_ORDER, placeholder="전체")
+st.sidebar.caption(auto_tab.status_line(cfg) + " — '⏱️ 자동 검증' 탭에서 켜고 끕니다")
 if st.sidebar.button("🔄 새로고침", width="stretch"):
     st.cache_data.clear()
     st.rerun()
@@ -157,8 +159,15 @@ if not runs.empty:
 st.title("🧪 ETL 검증 대시보드")
 st.caption(f"기존 ETL ↔ 신규 ETL 적재 결과 비교 · 결과 DB: `{DB}` · 조회 시각 {datetime.now():%Y-%m-%d %H:%M:%S}")
 
-tab_overview, tab_trend, tab_runs, tab_manual, tab_reg = st.tabs(
-    ["📋 테이블 현황", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행", "🗂️ 테이블 등록"])
+def _on_tab_change() -> None:
+    """탭 이동 시 새로고침: 결과/컬럼 캐시와 설정을 비우고 다시 읽는다 (콜백 후 자동 rerun)."""
+    st.cache_data.clear()
+    get_config.clear()
+
+
+tab_overview, tab_auto, tab_trend, tab_runs, tab_manual, tab_reg = st.tabs(
+    ["📋 테이블 현황", "⏱️ 자동 검증", "📈 추이", "🔍 실행 이력 · 상세", "▶️ 수동 실행", "🗂️ 테이블 등록"],
+    key="main_tab", on_change=_on_tab_change)
 
 # --------------------------------------------------------------------------- #
 # 테이블 현황
@@ -221,6 +230,12 @@ with tab_overview:
         ))
         st.plotly_chart(plot_layout(fig, height=max(180, 36 * len(piv) + 60)), width="stretch")
         st.caption(" · ".join(f"{STATUS[s][1]} {s}" for s in STATUS_ORDER))
+
+# --------------------------------------------------------------------------- #
+# 자동 검증 (켜기/끄기)
+# --------------------------------------------------------------------------- #
+with tab_auto:
+    auto_tab.render(cfg, cfg_path)
 
 # --------------------------------------------------------------------------- #
 # 추이
@@ -350,28 +365,28 @@ with tab_manual:
 
     if not all_tables:
         st.info("등록된 테이블이 없습니다. '테이블 등록' 탭에서 먼저 등록하세요.")
-        st.stop()
-    c1, c2 = st.columns(2)
-    t_name = c1.selectbox("테이블", all_tables)
-    rule = cfg.table(t_name)
-    mode = c2.selectbox("모드", ["incremental", "full", "count"], index=["incremental", "full", "count"].index(rule.mode))
-    ws, we = window_for(rule, datetime.now())
-    c3, c4 = st.columns(2)
-    d1 = c3.date_input("시작일", ws.date())
-    t1 = c3.time_input("시작시각", ws.time(), step=600)
-    d2 = c4.date_input("종료일", we.date())
-    t2 = c4.time_input("종료시각", we.time(), step=600)
-    st.caption(f"적재 조건(legacy): `{rule.legacy_condition}` · 공통 필터: `{rule.filter or '-'}` · 키: `{', '.join(rule.keys) or '없음'}`")
-    if st.button("검증 실행", type="primary"):
-        r = Runner(cfg)
-        try:
-            with st.spinner("검증 중..."):
-                run_id, status = r.run(rule, datetime.combine(d1, t1), datetime.combine(d2, t2), mode=mode, trigger="manual")
-        finally:
-            r.close()
-        st.cache_data.clear()
-        (st.success if status == "PASS" else st.warning if status == "WARN" else st.error)(
-            f"{badge(status)} · run_id {run_id} — '실행 이력 · 상세' 탭에서 확인하세요.")
+    else:
+        c1, c2 = st.columns(2)
+        t_name = c1.selectbox("테이블", all_tables)
+        rule = cfg.table(t_name)
+        mode = c2.selectbox("모드", ["incremental", "full", "count"], index=["incremental", "full", "count"].index(rule.mode))
+        ws, we = window_for(rule, datetime.now())
+        c3, c4 = st.columns(2)
+        d1 = c3.date_input("시작일", ws.date())
+        t1 = c3.time_input("시작시각", ws.time(), step=600)
+        d2 = c4.date_input("종료일", we.date())
+        t2 = c4.time_input("종료시각", we.time(), step=600)
+        st.caption(f"적재 조건(legacy): `{rule.legacy_condition}` · 공통 필터: `{rule.filter or '-'}` · 키: `{', '.join(rule.keys) or '없음'}`")
+        if st.button("검증 실행", type="primary"):
+            r = Runner(cfg)
+            try:
+                with st.spinner("검증 중..."):
+                    run_id, status = r.run(rule, datetime.combine(d1, t1), datetime.combine(d2, t2), mode=mode, trigger="manual")
+            finally:
+                r.close()
+            st.cache_data.clear()
+            (st.success if status == "PASS" else st.warning if status == "WARN" else st.error)(
+                f"{badge(status)} · run_id {run_id} — '실행 이력 · 상세' 탭에서 확인하세요.")
 
 # --------------------------------------------------------------------------- #
 # 테이블 등록

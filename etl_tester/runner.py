@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
+import socket
+import threading
 import time
 import traceback
 from datetime import datetime, timedelta
@@ -9,7 +13,7 @@ from datetime import datetime, timedelta
 from .compare import CompareResult, Diff, RowSet, compare_keyed, compare_keyless, resolve_columns
 from .config import AppConfig, TableRule, load_config, parse_hhmm
 from .db import Source, init_oracle_client
-from .store import ResultStore
+from .store import ALL, ResultStore
 
 log = logging.getLogger("etl_tester")
 
@@ -94,6 +98,30 @@ def due_windows(rule: TableRule, now: datetime, last_end: datetime | None,
         start = slot_floor(rule, start - timedelta(microseconds=1), interval_minutes)
         end = start + load
     return list(reversed(wins))
+
+
+def next_run_at(rule: TableRule, now: datetime) -> tuple[datetime, datetime, datetime]:
+    """now 이후 다음 자동 검증 (실행 시각, 윈도우 시작, 윈도우 끝)."""
+    _, load = _spans(rule, None)
+    start, _ = window_for(rule, now)
+    start = slot_next(rule, start)
+    return start + load + timedelta(minutes=rule.lag_minutes), start, start + load
+
+
+def resumed_after(rule: TableRule, wins: list[tuple[datetime, datetime]],
+                  on_since: datetime | None) -> list[tuple[datetime, datetime]]:
+    """자동 검증을 다시 켠 시각(on_since) 이전에 검증 시각이 지난 윈도우는 제외.
+
+    꺼져 있던 동안의 구간을 나중에 검증하면 이후 적재로 덮어쓴 값과 비교하게 되어 거짓 불일치가 난다.
+    """
+    if on_since is None:
+        return wins
+    lag = timedelta(minutes=rule.lag_minutes)
+    return [(ws, we) for ws, we in wins if we + lag >= on_since]
+
+
+class SchedulerAlreadyRunning(RuntimeError):
+    pass
 
 
 # --------------------------------------------------------------------------- #
@@ -196,15 +224,22 @@ class Runner:
         """도래한 검증 윈도우를 모두 실행. 실행 건수 반환."""
         now = now or datetime.now()
         done = 0
+        sw = self.store.switches()
+        all_on, all_since = sw.get(ALL, (True, None))
+        if not all_on:
+            return 0
         for rule in self.cfg.tables:
-            if not rule.enabled:
+            on, since = sw.get(rule.name, (True, None))
+            if not rule.enabled or not on:
                 continue
+            # 켜진 시각 이전 구간은 따라잡지 않음 (전체/테이블 중 나중에 켠 시각 기준)
+            on_since = max([d for d in (all_since, since) if d is not None], default=None)
             jobs = [(rule.mode, None)]
             if rule.mode == "incremental" and rule.full_interval_minutes:
                 jobs.append(("full", int(rule.full_interval_minutes)))
             for mode, interval in jobs:
                 last = self.store.last_window_end(rule.name, mode)
-                for ws, we in due_windows(rule, now, last, interval):
+                for ws, we in resumed_after(rule, due_windows(rule, now, last, interval), on_since):
                     self.run(rule, ws, we, mode=mode, trigger="schedule")
                     done += 1
         return done
@@ -230,14 +265,50 @@ class Runner:
         return True
 
     def serve(self, poll_seconds: int = 10) -> None:
+        pid, host = os.getpid(), socket.gethostname()
+        cur = self.store.scheduler_status()
+        if cur and cur["alive"] and (cur["pid"], cur["host"]) != (pid, host):
+            raise SchedulerAlreadyRunning(
+                f"스케줄러가 이미 실행 중입니다 (pid {cur['pid']}, {cur['host']}, 마지막 확인 {cur['heartbeat_at']:%H:%M:%S})")
+        self.store.scheduler_register(pid, host, datetime.now())
         self._fingerprint = self.cfg.fingerprint()
-        log.info("스케줄러 시작: 테이블 %d개, poll=%ss", len(self.cfg.tables), poll_seconds)
+        log.info("스케줄러 시작: 테이블 %d개, poll=%ss, pid=%s", len(self.cfg.tables), poll_seconds, pid)
         for e in self.cfg.load_errors:
             log.warning("테이블 설정 오류(건너뜀): %s", e)
-        while True:
-            try:
-                self.reload_if_changed()
-                self.tick()
-            except Exception:  # noqa: BLE001
-                log.exception("스케줄 루프 오류")
-            time.sleep(poll_seconds)
+
+        stop = threading.Event()
+
+        def beat() -> None:   # 검증이 오래 걸려도 살아 있음을 알리기 위해 별도 스레드
+            while not stop.wait(5):
+                try:
+                    if self.store.scheduler_heartbeat(pid, host):
+                        log.info("대시보드에서 스케줄러 종료 요청 → 현재 검증이 끝나면 종료")
+                        stop.set()
+                except Exception:  # noqa: BLE001
+                    log.exception("하트비트 기록 실패")
+
+        def on_term(*_):
+            raise SystemExit(0)
+
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, on_term)
+        threading.Thread(target=beat, name="heartbeat", daemon=True).start()
+        paused = None
+        try:
+            while not stop.is_set():
+                try:
+                    self.reload_if_changed()
+                    sw = self.store.switches()
+                    now_paused = not sw.get(ALL, (True, None))[0]
+                    if now_paused != paused:
+                        log.info("자동 검증 %s", "꺼짐 (대기)" if now_paused else "켜짐")
+                        paused = now_paused
+                    self.tick()
+                    self.store.scheduler_heartbeat(pid, host, tick=True)
+                except Exception:  # noqa: BLE001
+                    log.exception("스케줄 루프 오류")
+                stop.wait(poll_seconds)
+        finally:
+            stop.set()
+            self.store.scheduler_unregister(pid, host)
+            log.info("스케줄러 종료")

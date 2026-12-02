@@ -46,7 +46,28 @@ CREATE TABLE IF NOT EXISTS diffs (
     note          TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_diffs_run ON diffs(run_id);
+
+-- 자동 검증 켜기/끄기 (name='*' 는 전체). 행이 없으면 켜짐
+CREATE TABLE IF NOT EXISTS switches (
+    name        TEXT PRIMARY KEY,
+    enabled     INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- 상시 실행 중인 스케줄러 상태 (1행)
+CREATE TABLE IF NOT EXISTS scheduler (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    pid             INTEGER,
+    host            TEXT,
+    started_at      TEXT,
+    heartbeat_at    TEXT,
+    last_tick_at    TEXT,
+    stop_requested  INTEGER DEFAULT 0
+);
 """
+
+ALL = "*"                 # 전체 스위치 이름
+STALE_SECONDS = 40        # 하트비트가 이보다 오래되면 스케줄러가 멈춘 것으로 판단
 
 COUNT_COLUMNS = {
     "MISSING_IN_NEW": "missing_in_new",
@@ -118,3 +139,65 @@ class ResultStore:
                 "SELECT MAX(win_end) FROM runs WHERE table_name=? AND mode=? AND trigger='schedule' "
                 "AND status <> 'ERROR'", (table, mode)).fetchone()
         return datetime.strptime(r[0], TS) if r and r[0] else None
+
+    # ------------------------------------------------------------------ #
+    # 자동 검증 켜기/끄기
+    # ------------------------------------------------------------------ #
+    def switches(self) -> dict[str, tuple[bool, datetime]]:
+        """{이름: (켜짐 여부, 마지막 변경 시각)}. 행이 없는 이름은 켜짐."""
+        with self._conn() as c:
+            rows = c.execute("SELECT name, enabled, updated_at FROM switches").fetchall()
+        return {n: (bool(e), datetime.strptime(u, TS)) for n, e, u in rows}
+
+    def set_switch(self, name: str, enabled: bool) -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO switches (name, enabled, updated_at) VALUES (?,?,?) "
+                      "ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at "
+                      "WHERE switches.enabled <> excluded.enabled",
+                      (name, int(enabled), fmt(datetime.now())))
+
+    # ------------------------------------------------------------------ #
+    # 스케줄러 상태
+    # ------------------------------------------------------------------ #
+    def scheduler_status(self) -> dict | None:
+        with self._conn() as c:
+            c.row_factory = sqlite3.Row
+            r = c.execute("SELECT * FROM scheduler WHERE id = 1").fetchone()
+        if not r or not r["heartbeat_at"]:
+            return None
+        d = dict(r)
+        for k in ("started_at", "heartbeat_at", "last_tick_at"):
+            d[k] = datetime.strptime(d[k], TS) if d[k] else None
+        d["alive"] = (datetime.now() - d["heartbeat_at"]).total_seconds() < STALE_SECONDS
+        return d
+
+    def scheduler_register(self, pid: int, host: str, started_at: datetime) -> None:
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO scheduler (id, pid, host, started_at, heartbeat_at, last_tick_at, "
+                      "stop_requested) VALUES (1,?,?,?,?,NULL,0)", (pid, host, fmt(started_at), fmt(datetime.now())))
+
+    def scheduler_heartbeat(self, pid: int, host: str, tick: bool = False) -> bool:
+        """하트비트 기록. 종료 요청이 있으면 True."""
+        now = fmt(datetime.now())
+        with self._conn() as c:
+            c.execute("UPDATE scheduler SET heartbeat_at=?" + (", last_tick_at=?" if tick else "")
+                      + " WHERE id=1 AND pid=? AND host=?", ([now, now] if tick else [now]) + [pid, host])
+            r = c.execute("SELECT stop_requested FROM scheduler WHERE id=1 AND pid=? AND host=?",
+                          (pid, host)).fetchone()
+        return bool(r and r[0])
+
+    def scheduler_request_stop(self) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE scheduler SET stop_requested=1 WHERE id=1")
+
+    def scheduler_unregister(self, pid: int, host: str) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE scheduler SET heartbeat_at=NULL WHERE id=1 AND pid=? AND host=?", (pid, host))
+
+    def last_schedule_runs(self) -> dict[str, tuple[datetime, str, datetime | None]]:
+        """테이블별 마지막 자동 검증 (실행 시각, 상태, 윈도우 종료)."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT table_name, started_at, status, win_end FROM runs r WHERE trigger='schedule' AND run_id = "
+                "(SELECT MAX(run_id) FROM runs WHERE table_name=r.table_name AND trigger='schedule')").fetchall()
+        return {t: (datetime.strptime(s, TS), st, datetime.strptime(w, TS) if w else None) for t, s, st, w in rows}

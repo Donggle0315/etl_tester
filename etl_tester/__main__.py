@@ -152,7 +152,15 @@ def main(argv=None) -> int:
             return 0 if ok else 1
 
         if a.cmd == "schedule":
-            runner.serve(a.poll)
+            from .runner import SchedulerAlreadyRunning
+
+            try:
+                runner.serve(a.poll)
+            except SchedulerAlreadyRunning as e:
+                print(f"[오류] {e}", file=sys.stderr)
+                return 1
+            except KeyboardInterrupt:
+                pass
             return 0
 
         if a.cmd == "discover":

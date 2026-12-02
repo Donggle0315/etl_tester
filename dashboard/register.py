@@ -270,8 +270,7 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
 
     # ------------------------------------------------------------------ 5. 기타
     with st.expander("기타 옵션"):
-        o1, o2, o3 = st.columns(3)
-        enabled = o1.toggle("자동 검증 사용", value=bool(base.get("enabled", True)), key=K("en"))
+        o2, o3 = st.columns(2)
         full_iv = o2.number_input("추가 전체 비교 주기 (분, 0=안 함)", 0, 100000,
                                   int(base.get("full_interval_minutes") or 0), key=K("fiv"),
                                   help="증분 검증으로는 보이지 않는 물리 삭제를 잡기 위한 주기적 전체 비교")
@@ -281,7 +280,8 @@ def render(cfg: AppConfig, cfg_path: str, on_saved) -> None:
     entry: dict = {"name": name}
     if desc:
         entry["description"] = desc
-    entry["enabled"] = bool(enabled)
+    if base.get("enabled") is False:      # 파일에 직접 적은 제외 설정은 유지 (켜기/끄기는 '자동 검증' 탭)
+        entry["enabled"] = False
     entry["keys"] = keys
     if col_mode == "일부 컬럼 선택":
         entry["compare_columns"] = selected

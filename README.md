@@ -38,11 +38,23 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
    - 적재 판별 컬럼이 없는 테이블은 `--mode full` 또는 `--mode count`로 실행합니다.
    - 테이블 설정 일괄 생성: `python -m etl_tester discover 'TB_%' -o config/tables/auto.yaml`
      → 주석으로 표시된 경고(PK 없음, 컬럼 차이, 주기 기본값)를 검토하고, `table_files`에 등록하면 상시 검증 대상이 됩니다.
-5. 상시 실행: `nohup python -m etl_tester schedule &` (또는 cron/서비스 등록)
+5. 상시 실행: 대시보드의 **⏱️ 자동 검증** 탭에서 켭니다. 명령으로 띄우려면 `nohup python -m etl_tester schedule &` (또는 서비스 등록)
 6. 대시보드: `streamlit run dashboard/app.py -- --config config/config.yaml` (기본 포트 8501)
 
 > Oracle 11g 이하라서 thin 모드로 접속되지 않으면 `oracle_client_lib`에 Instant Client 경로를 지정합니다.
 > 접속은 SQLAlchemy URL 방식이라 PostgreSQL, MySQL, ODBC(Tibero 등)도 드라이버만 설치하면 쓸 수 있습니다.
+
+## 자동 검증 켜기/끄기
+
+대시보드의 **⏱️ 자동 검증** 탭에서 관리합니다. 등록한 인터페이스 시각마다 검증 구간(`시각 ~ 시각+적재 완료 시간`)이 끝나면 자동으로 검증합니다.
+
+- **자동 검증 전체:** 켜면 스케줄러가 없을 때 백그라운드로 띄웁니다. 대시보드를 꺼도 스케줄러는 계속 돕니다. 끄면 스케줄러는 남아 있지만 검증하지 않고 대기합니다.
+- **테이블별:** 표의 `자동 검증` 체크로 테이블마다 켜고 끕니다. 다음 검증 예정 시각과 마지막 자동 검증 결과도 표시됩니다.
+- 켜고 끈 상태는 결과 DB에 저장되고, 스케줄러가 10초 안에 반영합니다. 재시작은 필요 없습니다.
+- **다시 켜면 켠 이후 구간부터 검증합니다.** 꺼져 있던 동안의 구간은 이후 적재로 값이 덮어써졌을 수 있어 자동으로 따라잡지 않습니다. 필요하면 수동 실행이나 `backfill`로 확인합니다.
+- **스케줄러 종료** 버튼은 프로세스를 끝냅니다(진행 중인 검증은 마치고 종료). 스케줄러는 하나만 돌 수 있고, 이미 돌고 있으면 새로 띄운 것은 바로 종료됩니다.
+- 설정 파일에 `enabled: false`로 적은 테이블은 화면에서 켤 수 없습니다.
+- 로그: `<결과 DB 폴더>/logs/etl_tester.log`, 시작 오류는 `scheduler_console.log`
 
 ## 테이블 등록 화면
 
