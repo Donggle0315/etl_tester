@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "dashboard"))
 
 import auto as auto_tab  # noqa: E402
 import history  # noqa: E402
+from grid_filter import filter_df, signature  # noqa: E402
 from etl_tester.config import load_config  # noqa: E402
 
 # 상태 색상: 예약된 status 팔레트 (항상 아이콘 + 라벨과 함께 사용)
@@ -125,11 +126,11 @@ def render_full_rows(run, d: pd.DataFrame, show_ws: bool, detail: pd.DataFrame) 
     bad = set(zip(d[d.diff_type == "VALUE_DIFF"].key_json, d[d.diff_type == "VALUE_DIFF"].column_name))
     recs, cols = [], []
     for kj, lr, nr in rows.itertuples(index=False):
-        lr, nr = (json.loads(x) if x else None for x in (lr, nr))
+        lr, nr = jload(lr), jload(nr)          # 한쪽 행 없음 = None
         for c in list(lr or {}) + list(nr or {}):
             if c not in cols:
                 cols.append(c)
-        key = ", ".join(f"{k}={v}" for k, v in json.loads(kj).items())
+        key = ", ".join(f"{k}={v}" for k, v in (jload(kj) or {}).items())
         recs.append((kj, key, kinds.get(kj, ""), lr, nr))
 
     from excel_export import build_workbook
@@ -191,11 +192,17 @@ def render_full_rows(run, d: pd.DataFrame, show_ws: bool, detail: pd.DataFrame) 
         def hl(row):
             b = bad_by_key.get(key_of.get(row["키"]), set())
             return ["background-color: #dc3c3d33; font-weight: 600" if c in b else "" for c in row.index]
+        wdf = filter_df(wdf, f"fw_{run.run_id}", inline=True)
         shown = wdf.assign(**{c: wdf[c].map(visible_ws) for c in cols}) if show_ws else wdf
         st.dataframe(shown.style.apply(hl, axis=1), hide_index=True, width="stretch", height=420)
         st.download_button("⬇️ 전체 행 CSV", wdf.to_csv(index=False).encode("utf-8-sig"),
                            file_name=f"rows_{run.table_name}_{run.run_id}.csv", mime="text/csv",
                            key=f"frcsv_{run.run_id}")
+
+
+def jload(x, default=None):
+    """결과 DB 의 JSON 컬럼 읽기. 빈 값은 pandas 에서 None 또는 NaN(float) 으로 오므로 둘 다 default."""
+    return json.loads(x) if isinstance(x, str) and x else default
 
 
 def visible_ws(v):
@@ -235,7 +242,7 @@ def plot_layout(fig: go.Figure, height: int = 320) -> go.Figure:
 def render_queries(run) -> None:
     """실행 상세: 양쪽 DB 로 실행한 조회 쿼리 (바인드 변수는 실제 값으로 치환되어 저장됨)."""
     raw = load_queries(DB, int(run.run_id))
-    q = json.loads(raw) if isinstance(raw, str) and raw else None
+    q = jload(raw)
     if not q:
         st.caption("📜 이 실행은 쿼리 기록 기능 추가 전에 실행되어 조회 쿼리가 없습니다.")
         return
@@ -459,9 +466,12 @@ with tab_runs:
             "경고": hist.load_only_legacy + hist.load_only_new,
             "소요(초)": hist.duration_sec, "메시지": hist.message,
         })
+        hv = filter_df(hv, "hf")
+        hist = hist.loc[hv.index]          # 선택한 행 번호가 필터된 표 기준이 되도록 같이 거른다
         st.caption("행을 선택하면 아래에 상세 차이가 표시됩니다. 여러 행을 선택하면 한꺼번에 삭제할 수 있습니다.")
+        # 필터 결과가 바뀌면 선택 초기화 (이전 선택 번호가 다른 행을 가리키지 않도록)
         ev = st.dataframe(style_status(hv), hide_index=True, width="stretch", height=320,
-                          on_select="rerun", selection_mode="multi-row",
+                          on_select="rerun", selection_mode="multi-row", key=f"hist_grid_{signature(hv)}",
                           column_config={
                               "검증 구간 시작": st.column_config.DatetimeColumn(
                                   format="MM-DD HH:mm", help="이 시각 이후(포함)에 적재된 행을 비교 (:win_start)"),
@@ -503,7 +513,7 @@ with tab_runs:
             elif d.empty:
                 st.success("저장된 차이 내역이 없습니다.")
             else:
-                keys = d.key_json.map(lambda s: json.loads(s) if s else {})
+                keys = d.key_json.map(lambda s: jload(s, {}) or {})
                 kdf = pd.json_normalize(keys.tolist()).add_prefix("KEY.")
                 if "note" not in d:
                     d["note"] = None
@@ -511,26 +521,57 @@ with tab_runs:
                                     d[["column_name", "note", "legacy_value", "new_value"]].reset_index(drop=True)
                                     .rename(columns={"column_name": "컬럼", "note": "차이 설명",
                                                      "legacy_value": "기존 값", "new_value": "신규 값"})], axis=1)
+                # 차이 원인 = note 에서 괄호 설명을 뗀 것 (값 불일치만)
+                cause = (d.note.fillna("").str.replace(r" \(.*\)$", "", regex=True).replace("", "기타")
+                         .where(d.diff_type == "VALUE_DIFF").reset_index(drop=True))
+                rid = int(run.run_id)
+
+                def pick_table(title: str, counts: pd.Series, name: str, k: str) -> list:
+                    """요약 표. 행을 클릭(선택)하면 그 값들을 돌려준다."""
+                    st.markdown(f"**{title}**")
+                    t = counts.rename_axis(name).rename("건수").reset_index()
+                    ev2 = st.dataframe(t, hide_index=True, width="stretch", key=f"{k}_{rid}",
+                                       on_select="rerun", selection_mode="multi-row",
+                                       height=min(35 * (len(t) + 1) + 3, 250))
+                    sel = ev2.selection.rows if ev2 and ev2.selection else []
+                    return list(t.iloc[sel][name]) if sel else []
+
                 c1, c2 = st.columns([1, 2])
                 with c1:
-                    st.markdown("**유형별 건수**")
-                    st.dataframe(detail.유형.value_counts().rename("건수"), width="stretch")
-                    notes = d[d.diff_type == "VALUE_DIFF"].note.fillna("").str.replace(r" \(.*\)$", "", regex=True)
-                    if not notes.empty:
-                        st.markdown("**차이 원인별 건수**")
-                        st.dataframe(notes.replace("", "기타").value_counts().rename("건수"), width="stretch")
+                    st.caption("👆 아래 표의 행이나 막대를 클릭하면 오른쪽 목록이 그 건들만 보입니다 (여러 개 선택 가능).")
+                    sel_types = pick_table("유형별 건수", detail.유형.value_counts(), "유형", "pick_type")
+                    sel_causes = []
+                    if cause.notna().any():
+                        sel_causes = pick_table("차이 원인별 건수", cause.value_counts(), "차이 원인", "pick_cause")
                     vd = d[d.diff_type == "VALUE_DIFF"].column_name.value_counts()
+                    sel_cols = []
                     if not vd.empty:
                         st.markdown("**값 불일치 컬럼**")
                         fig = go.Figure(go.Bar(x=vd.values[::-1], y=vd.index[::-1], orientation="h",
                                                marker_color="#00b894",
                                                hovertemplate="%{y}: %{x}건<extra></extra>"))
-                        fig.update_layout(bargap=0.3)
-                        st.plotly_chart(plot_layout(fig, height=max(140, 30 * len(vd) + 40)),
-                                        width="stretch")
+                        fig.update_layout(bargap=0.3, clickmode="event+select", dragmode=False)
+                        ev3 = st.plotly_chart(plot_layout(fig, height=max(140, 30 * len(vd) + 40)),
+                                              width="stretch", key=f"pick_col_{rid}",
+                                              on_select="rerun", selection_mode="points")
+                        pts = (ev3.selection.points if ev3 and ev3.selection else []) or []
+                        sel_cols = list(dict.fromkeys(p["y"] for p in pts if p.get("y") is not None))
                 with c2:
-                    types = st.multiselect("유형 필터", sorted(detail.유형.unique()), placeholder="전체")
-                    dv = detail[detail.유형.isin(types)] if types else detail
+                    dv = detail
+                    picks = []
+                    if sel_types:
+                        dv = dv[dv.유형.isin(sel_types)]
+                        picks.append("유형 = " + ", ".join(sel_types))
+                    if sel_causes:
+                        dv = dv[cause.loc[dv.index].isin(sel_causes)]
+                        picks.append("차이 원인 = " + ", ".join(sel_causes))
+                    if sel_cols:
+                        dv = dv[dv.컬럼.isin(sel_cols)]
+                        picks.append("컬럼 = " + ", ".join(sel_cols))
+                    if picks:
+                        st.info(f"🔎 {' · '.join(picks)} → {len(dv):,} / {len(detail):,}건 "
+                                "(왼쪽에서 선택을 풀면 전체가 보입니다)")
+                    dv = filter_df(dv, f"df_{rid}")
                     show_ws = st.toggle("공백 문자 표시 (␣ 공백, ⇥ 탭, ↵ 개행)", value=True)
                     st.dataframe(dv.assign(**{c: dv[c].map(visible_ws) for c in ("기존 값", "신규 값")}) if show_ws else dv,
                                  hide_index=True, width="stretch", height=360)
